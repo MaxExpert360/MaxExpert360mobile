@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import { Header } from './components/Header';
 import { Hero } from './components/Hero';
 import { ServicesSection } from './components/ServicesSection';
@@ -20,8 +20,9 @@ import {
   Language, 
   BookingCart 
 } from './types';
-import { createDefaultCart, openOfficialSquareBooking } from './services/squareBookings';
+import { createDefaultCart } from './services/squareBookings';
 import { WINTER_MODE } from './config/winterMode';
+import { getApiUrl } from './config/api';
 
 export function App() {
   const [currentLang, setCurrentLang] = useState<Language>('fr');
@@ -29,6 +30,33 @@ export function App() {
   const [isCallbackOpen, setIsCallbackOpen] = useState(false);
   const [isWriteReviewOpen, setIsWriteReviewOpen] = useState(false);
   const [isChatOpen, setIsChatOpen] = useState(false);
+  const [isAiChatAvailable, setIsAiChatAvailable] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    fetch(getApiUrl('/api/chat/status'), { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const ct = res.headers.get('content-type') || '';
+        if (!ct.includes('application/json')) return null;
+        return res.json();
+      })
+      .then((data) => {
+        if (data && data.available === true) {
+          setIsAiChatAvailable(true);
+        }
+      })
+      .catch(() => {
+        setIsAiChatAvailable(false);
+      })
+      .finally(() => clearTimeout(timer));
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, []);
   
   const [activeCategoryTab, setActiveCategoryTab] = useState<'auto' | 'furniture' | 'carpet' | 'mattress' | 'truck'>(
     WINTER_MODE ? 'furniture' : 'auto'
@@ -175,7 +203,7 @@ export function App() {
         onOpenBooking={handleOpenBooking}
         onOpenCallback={handleOpenCallback}
         onOpenWriteReview={handleOpenWriteReview}
-        onOpenChat={handleOpenChat}
+        onOpenChat={isAiChatAvailable ? handleOpenChat : undefined}
       />
 
       {/* Main Page Flow */}
@@ -251,21 +279,25 @@ export function App() {
         currentLang={currentLang}
         onOpenBooking={handleOpenBooking}
         onOpenCallback={handleOpenCallback}
-        onOpenChat={handleOpenChat}
+        onOpenChat={isAiChatAvailable ? handleOpenChat : undefined}
       />
 
-      {/* Floating AI Bot Launcher */}
-      <FloatingAiBotLauncher 
-        currentLang={currentLang}
-        onOpenChat={handleOpenChat}
-      />
+      {/* Floating AI Bot Launcher (only when Gemini integration is configured) */}
+      {isAiChatAvailable && (
+        <FloatingAiBotLauncher 
+          currentLang={currentLang}
+          onOpenChat={handleOpenChat}
+        />
+      )}
 
       {/* Gemini AI Multi-turn Chatbot Modal */}
-      <GeminiChatModal 
-        isOpen={isChatOpen}
-        onClose={() => setIsChatOpen(false)}
-        currentLang={currentLang}
-      />
+      {isAiChatAvailable && (
+        <GeminiChatModal 
+          isOpen={isChatOpen}
+          onClose={() => setIsChatOpen(false)}
+          currentLang={currentLang}
+        />
+      )}
 
       {/* Multi-Step Mobile Booking & Quote Modal */}
       <BookingModal 
@@ -273,7 +305,7 @@ export function App() {
         onClose={() => setIsBookingOpen(false)}
         currentLang={currentLang}
         initialCart={cart}
-        onCartUpdate={setCart}
+        onCartUpdate={handleCartChange}
         initialState={activeCalculatorState}
         initialEstimatedPrice={activeEstimatedPrice}
       />

@@ -27,13 +27,20 @@ export async function getGoogleMapsApiKey(): Promise<string> {
 
   // 2. Fetch from same-origin backend config endpoint
   try {
-    const res = await fetch(getApiUrl('/api/maps/config'));
-    if (res.ok) {
-      const data = await res.json();
-      if (data.apiKey && typeof data.apiKey === 'string') {
-        cachedApiKey = data.apiKey.trim();
-        return cachedApiKey;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await fetch(getApiUrl('/api/maps/config'), { signal: controller.signal });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = await res.json();
+        if (data.apiKey && typeof data.apiKey === 'string') {
+          cachedApiKey = data.apiKey.trim();
+          return cachedApiKey;
+        }
       }
+    } finally {
+      clearTimeout(timer);
     }
   } catch (err) {
     console.warn('[Google Maps Loader] Could not fetch maps config from server:', err);

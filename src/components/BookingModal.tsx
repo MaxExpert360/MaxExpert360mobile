@@ -73,6 +73,7 @@ import {
 import { ensureGoogleMapsLoaded } from '../services/googleMapsLoader';
 import { VisualDatePicker } from './VisualDatePicker';
 import { WINTER_MODE } from '../config/winterMode';
+import { getApiUrl } from '../config/api';
 
 interface BookingModalProps {
   isOpen: boolean;
@@ -117,6 +118,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
   const [resendNotice, setResendNotice] = useState<string | null>(null);
   const [cooldownSeconds, setCooldownSeconds] = useState(0);
   const [isPhoneVerified, setIsPhoneVerified] = useState(false);
+  const [smsVerificationToken, setSmsVerificationToken] = useState('');
   const [verifiedCustomer, setVerifiedCustomer] = useState<any | null>(null);
   const [loyaltySummary, setLoyaltySummary] = useState<any | null>(null);
   const [welcomeBanner, setWelcomeBanner] = useState<string | null>(null);
@@ -148,16 +150,44 @@ export const BookingModal: React.FC<BookingModalProps> = ({
   const [carpetDescInput, setCarpetDescInput] = useState('');
   const [mattressDescInput, setMattressDescInput] = useState('');
   const [truckDescInput, setTruckDescInput] = useState('');
+  const [userNotesInput, setUserNotesInput] = useState('');
   const [bookingPhotos, setBookingPhotos] = useState<string[]>([]);
   const [isUploadingPhotos, setIsUploadingPhotos] = useState(false);
+  const [photoUploadNotice, setPhotoUploadNotice] = useState<string | null>(null);
+  const selectingSuggestionRef = useRef(false);
+  const clientRequestIdRef = useRef<string>(`req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
 
   const handleBookingPhotoFiles = async (files: FileList | null) => {
     if (!files) return;
-    const selected = Array.from(files).slice(0, Math.max(0, 5 - bookingPhotos.length));
+    setPhotoUploadNotice(null);
+    const remainingSlots = Math.max(0, 5 - bookingPhotos.length);
+    if (remainingSlots <= 0) {
+      setPhotoUploadNotice(
+        currentLang === 'en'
+          ? 'Maximum of 5 photos allowed.'
+          : currentLang === 'ua'
+          ? 'Можна додати максимум 5 фото.'
+          : 'Maximum de 5 photos atteint.'
+      );
+      return;
+    }
+
+    const selected = Array.from(files).slice(0, remainingSlots);
     const valid = selected.filter(file => file.type.startsWith('image/') && file.size <= 10 * 1024 * 1024);
-    if (valid.length === 0) return;
+    if (valid.length === 0) {
+      setPhotoUploadNotice(
+        currentLang === 'en'
+          ? 'Please choose valid image files under 10 MB.'
+          : currentLang === 'ua'
+          ? 'Оберіть зображення розміром до 10 МБ.'
+          : 'Veuillez choisir des images valides de moins de 10 Mo.'
+      );
+      return;
+    }
 
     setIsUploadingPhotos(true);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
     try {
       const base64List = await Promise.all(valid.map(file => new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
@@ -166,21 +196,33 @@ export const BookingModal: React.FC<BookingModalProps> = ({
         reader.readAsDataURL(file);
       })));
 
-      // Upload directly to server disk endpoint (/api/upload-photos)
-      const res = await fetch('/api/upload-photos', {
+      // Upload directly to private backend upload endpoint
+      const res = await fetch(getApiUrl('/api/upload-photos'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ photos: base64List })
+        body: JSON.stringify({ photos: base64List }),
+        signal: controller.signal
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('non-json-response');
+      }
       const data = await res.json();
-      if (data.success && Array.isArray(data.urls) && data.urls.length > 0) {
+      if (res.ok && data.success && Array.isArray(data.urls) && data.urls.length > 0) {
         setBookingPhotos(prev => [...prev, ...data.urls].slice(0, 5));
       } else {
-        setBookingPhotos(prev => [...prev, ...base64List].slice(0, 5));
+        throw new Error(data.error || 'upload-failed');
       }
     } catch {
-      // Fallback in case of network issue
+      setPhotoUploadNotice(
+        currentLang === 'en'
+          ? 'Photo upload is temporarily unavailable. You can still complete your booking without photos.'
+          : currentLang === 'ua'
+          ? 'Завантаження фото тимчасово недоступне. Ви все одно можете завершити запис без фото.'
+          : 'L’envoi des photos est temporairement indisponible. Vous pouvez tout de même finaliser votre réservation sans photo.'
+      );
     } finally {
+      clearTimeout(timer);
       setIsUploadingPhotos(false);
     }
   };
@@ -243,7 +285,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     setSquareAvailabilityNotice(null);
 
     try {
-      const res = await checkSquareAvailability(newDate);
+      const res = await checkSquareAvailability(newDate, undefined, currentLang);
       if (res && res.success && Array.isArray(res.availabilities)) {
         const slots = extractQuebecSlotsFromSquareAvailability(res.availabilities, newDate);
         setSquareAvailableSlots(slots);
@@ -256,17 +298,36 @@ export const BookingModal: React.FC<BookingModalProps> = ({
           }));
         } else {
           setFormData(prev => ({ ...prev, preferredTimeSlot: '' }));
-          setSquareAvailabilityNotice('Aucun créneau disponible pour cette date.');
+          setSquareAvailabilityNotice(
+            currentLang === 'en'
+              ? 'No available time slots for this date.'
+              : currentLang === 'ua'
+              ? 'Немає вільних слотів на цю дату.'
+              : 'Aucun créneau disponible pour cette date.'
+          );
         }
       } else {
         setSquareAvailableSlots([]);
         setSquareAvailabilityChecked(true);
-        setSquareAvailabilityNotice(res?.error || 'Aucune disponibilité retournée par Square.');
+        setSquareAvailabilityNotice(
+          res?.error ||
+            (currentLang === 'en'
+              ? 'Unable to verify real-time availability right now.'
+              : currentLang === 'ua'
+              ? 'Наразі не вдається перевірити вільні години.'
+              : 'Impossible de vérifier les disponibilités pour le moment.')
+        );
       }
     } catch {
       setSquareAvailableSlots([]);
       setSquareAvailabilityChecked(true);
-      setSquareAvailabilityNotice('Erreur lors de la vérification de la disponibilité.');
+      setSquareAvailabilityNotice(
+        currentLang === 'en'
+          ? 'Error checking Square availability.'
+          : currentLang === 'ua'
+          ? 'Помилка перевірки вільних годин.'
+          : 'Erreur lors de la vérification de la disponibilité.'
+      );
     } finally {
       setIsLoadingSquareAvailability(false);
     }
@@ -286,17 +347,25 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     return () => clearInterval(interval);
   }, [phoneInput, smsSentNotice]);
 
+  useEffect(() => {
+    return () => {
+      if (autocompleteTimeoutRef.current) {
+        clearTimeout(autocompleteTimeoutRef.current);
+      }
+    };
+  }, []);
+
   // Check Square backend status and preload Google Maps on mount
   useEffect(() => {
     if (isOpen) {
-      checkSquareServerStatus()
+      checkSquareServerStatus(currentLang)
         .then(status => setSquareStatus(status))
         .catch(() => setSquareStatus({ configured: false, environment: 'unknown' }));
       ensureGoogleMapsLoaded().catch(() => {});
     }
-  }, [isOpen]);
+  }, [isOpen, currentLang]);
 
-  // Sync cart and formData ONLY when modal opens (not on subsequent internal cart updates)
+  // Sync cart and formData when modal opens without discarding unsaved user draft
   const wasOpenRef = useRef(false);
   useEffect(() => {
     if (isOpen && !wasOpenRef.current) {
@@ -304,6 +373,9 @@ export const BookingModal: React.FC<BookingModalProps> = ({
         setCart(initialCart);
       }
       if (initialState) {
+        if (initialState.carpetDetailsSummary) {
+          setCarpetDescInput(initialState.carpetDetailsSummary);
+        }
         setFormData(prev => ({
           ...prev,
           vehicleCategory: initialState.vehicleCategory || prev.vehicleCategory,
@@ -332,15 +404,19 @@ export const BookingModal: React.FC<BookingModalProps> = ({
           }
         }
       }
-      setStep(1);
+      // Reset to Step 1 only when starting fresh after a completed booking
+      if (step === 5 || bookingResult) {
+        setStep(1);
+        setBookingResult(null);
+        clientRequestIdRef.current = `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      }
       setIsSubmitting(false);
       setSubmissionError(null);
       setValidationError(null);
-      setBookingResult(null);
       setCopiedToast(false);
     }
     wasOpenRef.current = isOpen;
-  }, [isOpen, initialCart, initialState]);
+  }, [isOpen, initialCart, initialState, step, bookingResult]);
 
   const triggerValidation = (fieldKey: string, elementId: string, message: string) => {
     setValidationError({ field: fieldKey, message });
@@ -446,6 +522,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     setPhoneInput(rawVal);
     if (validationError?.field === 'phone') setValidationError(null);
     setIsPhoneVerified(false);
+    setSmsVerificationToken('');
     setSmsSentNotice(null);
     setWelcomeBanner(null);
 
@@ -471,7 +548,15 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     const phoneCheck = normalizeCanadianPhoneClient(raw);
 
     if (!phoneCheck.isValid) {
-      triggerValidation('phone', 'booking-field-phone', 'Veuillez entrer un numéro de téléphone canadien valide (ex: 819 555-1234).');
+      triggerValidation(
+        'phone',
+        'booking-field-phone',
+        currentLang === 'en'
+          ? 'Please enter a valid Canadian phone number (e.g. 819 555-1234).'
+          : currentLang === 'ua'
+          ? 'Введіть дійсний канадський номер телефону (напр. 819 555-1234).'
+          : 'Veuillez entrer un numéro de téléphone canadien valide (ex: 819 555-1234).'
+      );
       return;
     }
 
@@ -489,7 +574,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     setResendNotice(null);
 
     try {
-      const res = await requestSmsVerification(phoneCheck.e164, isResend);
+      const res = await requestSmsVerification(phoneCheck.e164, isResend, currentLang);
 
       const cooldownSec = res.cooldownSeconds || 60;
       const targetTime = Date.now() + cooldownSec * 1000;
@@ -497,14 +582,36 @@ export const BookingModal: React.FC<BookingModalProps> = ({
       setCooldownSeconds(cooldownSec);
 
       if (isResend) {
-        setResendNotice('Un nouveau code a été envoyé.');
-        setSmsSentNotice(res.message || 'Un nouveau code a été envoyé.');
+        const sentMsg =
+          currentLang === 'en'
+            ? 'A new code has been sent.'
+            : currentLang === 'ua'
+            ? 'Новий код надіслано.'
+            : 'Un nouveau code a été envoyé.';
+        setResendNotice(sentMsg);
+        setSmsSentNotice(res.message || sentMsg);
       } else {
         const masked = res.maskedPhone || `+1 (***) ***-${cleanTen.substring(6)}`;
-        setSmsSentNotice(res.message || `Code envoyé au ${masked}`);
+        setSmsSentNotice(
+          res.message ||
+            (currentLang === 'en'
+              ? `Code sent to ${masked}`
+              : currentLang === 'ua'
+              ? `Код надіслано на ${masked}`
+              : `Code envoyé au ${masked}`)
+        );
       }
     } catch (err: any) {
-      triggerValidation('phone', 'booking-field-phone', err.message || 'Impossible d’envoyer le code pour le moment. Veuillez réessayer.');
+      triggerValidation(
+        'phone',
+        'booking-field-phone',
+        err.message ||
+          (currentLang === 'en'
+            ? 'Unable to send the verification code right now. Please try again.'
+            : currentLang === 'ua'
+            ? 'Не вдалося надіслати код перевірки. Спробуйте ще раз.'
+            : 'Impossible d’envoyer le code pour le moment. Veuillez réessayer.')
+      );
     } finally {
       setIsSendingCode(false);
     }
@@ -515,11 +622,27 @@ export const BookingModal: React.FC<BookingModalProps> = ({
 
     const phoneCheck = normalizeCanadianPhoneClient(phoneInput.trim());
     if (!phoneCheck.isValid) {
-      triggerValidation('phone', 'booking-field-phone', 'Veuillez entrer un numéro de téléphone canadien valide.');
+      triggerValidation(
+        'phone',
+        'booking-field-phone',
+        currentLang === 'en'
+          ? 'Please enter a valid Canadian phone number.'
+          : currentLang === 'ua'
+          ? 'Введіть дійсний канадський номер телефону.'
+          : 'Veuillez entrer un numéro de téléphone canadien valide.'
+      );
       return;
     }
     if (!smsCodeInput.trim() || smsCodeInput.trim().length < 4) {
-      triggerValidation('smsCode', 'booking-field-code', 'Veuillez entrer le code de vérification reçu par SMS.');
+      triggerValidation(
+        'smsCode',
+        'booking-field-code',
+        currentLang === 'en'
+          ? 'Please enter the verification code received by SMS.'
+          : currentLang === 'ua'
+          ? 'Введіть код перевірки з SMS.'
+          : 'Veuillez entrer le code de vérification reçu par SMS.'
+      );
       return;
     }
 
@@ -527,11 +650,14 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     setValidationError(null);
 
     try {
-      const res = await verifySmsCode(phoneCheck.e164, smsCodeInput.trim());
+      const res = await verifySmsCode(phoneCheck.e164, smsCodeInput.trim(), currentLang);
       setIsPhoneVerified(true);
+      const token = res.verificationToken || '';
+      setSmsVerificationToken(token);
       setFormData(prev => ({
         ...prev,
-        clientPhone: res.customer?.phone || phoneCheck.e164
+        clientPhone: res.customer?.phone || phoneCheck.e164,
+        smsVerificationToken: token
       }));
 
       // If returning customer: prefill contact & address information
@@ -573,7 +699,16 @@ export const BookingModal: React.FC<BookingModalProps> = ({
         setLoyaltySummary(res.loyalty);
       }
     } catch (err: any) {
-      triggerValidation('smsCode', 'booking-field-code', err.message || 'Le code de vérification est incorrect.');
+      triggerValidation(
+        'smsCode',
+        'booking-field-code',
+        err.message ||
+          (currentLang === 'en'
+            ? 'The verification code is incorrect.'
+            : currentLang === 'ua'
+            ? 'Невірний код перевірки.'
+            : 'Le code de vérification est incorrect.')
+      );
     } finally {
       setIsVerifyingCode(false);
     }
@@ -625,10 +760,16 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     if (val.trim().length >= 2) {
       setIsSearchingAddress(true);
       autocompleteTimeoutRef.current = setTimeout(async () => {
-        const suggestions = await fetchAddressSuggestions(val);
-        setAddressSuggestions(suggestions);
-        setShowSuggestionsDropdown(suggestions.length > 0);
-        setIsSearchingAddress(false);
+        try {
+          const suggestions = await fetchAddressSuggestions(val);
+          setAddressSuggestions(suggestions);
+          setShowSuggestionsDropdown(suggestions.length > 0);
+        } catch {
+          setAddressSuggestions([]);
+          setShowSuggestionsDropdown(false);
+        } finally {
+          setIsSearchingAddress(false);
+        }
       }, 200);
     } else {
       setAddressSuggestions([]);
@@ -638,16 +779,32 @@ export const BookingModal: React.FC<BookingModalProps> = ({
   };
 
   const handleSelectAddressSuggestion = async (sug: AddressSuggestionItem) => {
+    if (selectingSuggestionRef.current) return;
+    selectingSuggestionRef.current = true;
     setShowSuggestionsDropdown(false);
     setIsSearchingAddress(true);
     setPostalCodeErrorNotice(null);
 
-    // Fetch place details from backend API (which extracts Google address components)
-    const details = await fetchPlaceDetails(sug.placeId, sug.description);
-    setIsSearchingAddress(false);
+    let details: Awaited<ReturnType<typeof fetchPlaceDetails>> = null;
+    try {
+      details = await fetchPlaceDetails(sug.placeId, sug.description);
+    } finally {
+      setIsSearchingAddress(false);
+      setTimeout(() => {
+        selectingSuggestionRef.current = false;
+      }, 250);
+    }
 
     if (!details || !details.formattedAddress) {
-      triggerValidation('serviceAddress', 'booking-field-address', 'Impossible de vérifier cette adresse. Veuillez sélectionner une autre suggestion Google.');
+      triggerValidation(
+        'serviceAddress',
+        'booking-field-address',
+        currentLang === 'en'
+          ? 'Unable to verify this address. Please pick another suggestion.'
+          : currentLang === 'ua'
+          ? 'Не вдалося перевірити цю адресу. Оберіть іншу підказку.'
+          : 'Impossible de vérifier cette adresse. Veuillez sélectionner une autre suggestion.'
+      );
       setIsAddressConfirmed(false);
       setFormData(prev => ({
         ...prev,
@@ -802,38 +959,85 @@ export const BookingModal: React.FC<BookingModalProps> = ({
   // Google Ads conversion tracking: fires exactly once when booking is confirmed with valid bookingId
   useEffect(() => {
     if (step === 5 && bookingResult?.bookingId) {
-      const storageKey = `gads_conv_${bookingResult.bookingId}`;
-      if (!sessionStorage.getItem(storageKey)) {
-        sessionStorage.setItem(storageKey, 'true');
+      try {
+        const storageKey = `gads_conv_${bookingResult.bookingId}`;
+        let alreadyTracked = false;
         try {
-          if (typeof (window as any).gtag === 'function') {
-            (window as any).gtag('event', 'conversion', {
-              send_to: 'AW-CONVERSION_ID/LABEL',
-              value: finalAdjustedTotal,
-              currency: 'CAD',
-              transaction_id: bookingResult.bookingId
-            });
-            console.log('[Google Ads Conversion] Event fired successfully for booking ID:', bookingResult.bookingId);
+          alreadyTracked = Boolean(sessionStorage.getItem(storageKey));
+          if (!alreadyTracked) {
+            sessionStorage.setItem(storageKey, 'true');
           }
-        } catch (e) {
-          console.warn('[Google Ads Conversion] Could not fire event:', e);
+        } catch {
+          // ignore restricted sessionStorage contexts
         }
+        if (!alreadyTracked && typeof (window as any).gtag === 'function') {
+          (window as any).gtag('event', 'conversion', {
+            send_to: 'AW-CONVERSION_ID/LABEL',
+            value: finalAdjustedTotal,
+            currency: 'CAD',
+            transaction_id: bookingResult.bookingId
+          });
+          console.log('[Google Ads Conversion] Event fired successfully for booking ID:', bookingResult.bookingId);
+        }
+      } catch (e) {
+        console.warn('[Google Ads Conversion] Could not fire event:', e);
       }
     }
   }, [step, bookingResult, finalAdjustedTotal]);
 
   // ================= STEP VALIDATION RULES =================
   const validateStep = (currentStepNumber: 1 | 2 | 3 | 4): boolean => {
-    // Step 1: Phone number
+    // Step 1: Phone number (+ SMS OTP if requested)
     if (currentStepNumber === 1) {
       if (!phoneInput.trim()) {
-        triggerValidation('phone', 'booking-field-phone', 'Veuillez entrer votre numéro de téléphone.');
+        triggerValidation(
+          'phone',
+          'booking-field-phone',
+          currentLang === 'en'
+            ? 'Please enter your mobile phone number.'
+            : currentLang === 'ua'
+            ? 'Введіть ваш номер мобільного телефону.'
+            : 'Veuillez entrer votre numéro de téléphone.'
+        );
         return false;
       }
 
       const phoneCheck = normalizeCanadianPhoneClient(phoneInput.trim());
       if (!phoneCheck.isValid) {
-        triggerValidation('phone', 'booking-field-phone', 'Veuillez entrer un numéro de téléphone canadien valide (ex: 819 555-1234).');
+        triggerValidation(
+          'phone',
+          'booking-field-phone',
+          currentLang === 'en'
+            ? 'Please enter a valid Canadian phone number (e.g. 819 555-1234).'
+            : currentLang === 'ua'
+            ? 'Введіть дійсний канадський номер телефону (напр. 819 555-1234).'
+            : 'Veuillez entrer un numéro de téléphone canadien valide (ex: 819 555-1234).'
+        );
+        return false;
+      }
+
+      if (!isPhoneVerified) {
+        if (smsSentNotice) {
+          triggerValidation(
+            'smsCode',
+            'booking-field-code',
+            currentLang === 'en'
+              ? 'Please verify the SMS code sent to your phone before continuing.'
+              : currentLang === 'ua'
+              ? 'Підтвердіть SMS-код, надісланий на ваш телефон, перш ніж продовжити.'
+              : 'Veuillez valider le code SMS envoyé sur votre téléphone avant de continuer.'
+          );
+        } else {
+          triggerValidation(
+            'phone',
+            'booking-field-phone',
+            currentLang === 'en'
+              ? 'Please verify your mobile number via SMS first, or call us at 873-657-5102.'
+              : currentLang === 'ua'
+              ? 'Спочатку підтвердіть номер телефону через SMS або зателефонуйте 873-657-5102.'
+              : 'Veuillez d’abord envoyer et confirmer votre code par SMS pour continuer, ou appelez le 873-657-5102.'
+          );
+        }
         return false;
       }
 
@@ -846,19 +1050,40 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     // Step 2: Name / Email & Address / Postal Code
     if (currentStepNumber === 2) {
       if (!clientName.trim()) {
-        triggerValidation('clientName', 'booking-field-name', 'Veuillez entrer votre nom et prénom.');
+        triggerValidation(
+          'clientName',
+          'booking-field-name',
+          currentLang === 'en'
+            ? 'Please enter your full name.'
+            : currentLang === 'ua'
+            ? 'Введіть ваше імʼя та прізвище.'
+            : 'Veuillez entrer votre nom et prénom.'
+        );
         return false;
       }
 
       if (!addressInput.trim() || addressInput.trim().length < 3) {
-        triggerValidation('serviceAddress', 'booking-field-address', 'Veuillez entrer votre adresse de service à domicile.');
+        triggerValidation(
+          'serviceAddress',
+          'booking-field-address',
+          currentLang === 'en'
+            ? 'Please enter your mobile service address.'
+            : currentLang === 'ua'
+            ? 'Введіть адресу для виїзного обслуговування.'
+            : 'Veuillez entrer votre adresse de service à domicile.'
+        );
         return false;
       }
 
       // Postal code validation: accept valid Canadian postal code (A1A 1A1)
       const rawPostal = postalCodeInput.trim() || formData.postalCode?.trim() || '';
       if (!rawPostal) {
-        const errorMsg = 'Le code postal est requis (ex: J2C 1A1).';
+        const errorMsg =
+          currentLang === 'en'
+            ? 'Postal code is required (e.g. J2C 1A1).'
+            : currentLang === 'ua'
+            ? 'Поштовий індекс обовʼязковий (напр. J2C 1A1).'
+            : 'Le code postal est requis (ex: J2C 1A1).';
         setPostalCodeErrorNotice(errorMsg);
         triggerValidation('postalCode', 'booking-field-postal', errorMsg);
         return false;
@@ -866,7 +1091,12 @@ export const BookingModal: React.FC<BookingModalProps> = ({
 
       const normalizedPostal = normalizeCanadianPostalCode(rawPostal);
       if (!validateCanadianPostalCode(normalizedPostal)) {
-        const errorMsg = 'Veuillez entrer un code postal canadien valide (ex. J2C 1A1).';
+        const errorMsg =
+          currentLang === 'en'
+            ? 'Please enter a valid Canadian postal code (e.g. J2C 1A1).'
+            : currentLang === 'ua'
+            ? 'Введіть дійсний канадський поштовий індекс (напр. J2C 1A1).'
+            : 'Veuillez entrer un code postal canadien valide (ex. J2C 1A1).';
         setPostalCodeErrorNotice(errorMsg);
         triggerValidation('postalCode', 'booking-field-postal', errorMsg);
         return false;
@@ -876,17 +1106,41 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     // Step 3: Cart Services, Date & Time Slot
     if (currentStepNumber === 3) {
       if (cart.items.length === 0) {
-        triggerValidation('cart', 'booking-field-cart', 'Veuillez sélectionner au moins une prestation.');
+        triggerValidation(
+          'cart',
+          'booking-field-cart',
+          currentLang === 'en'
+            ? 'Please select at least one service.'
+            : currentLang === 'ua'
+            ? 'Оберіть принаймні одну послугу.'
+            : 'Veuillez sélectionner au moins une prestation.'
+        );
         return false;
       }
 
       if (!formData.preferredDate) {
-        triggerValidation('preferredDate', 'booking-field-date', 'Veuillez sélectionner une date de rendez-vous.');
+        triggerValidation(
+          'preferredDate',
+          'booking-field-date',
+          currentLang === 'en'
+            ? 'Please choose an appointment date.'
+            : currentLang === 'ua'
+            ? 'Оберіть дату запису.'
+            : 'Veuillez sélectionner une date de rendez-vous.'
+        );
         return false;
       }
 
       if (!formData.preferredTimeSlot) {
-        triggerValidation('preferredTimeSlot', 'booking-field-timeslot', 'Veuillez sélectionner un créneau horaire.');
+        triggerValidation(
+          'preferredTimeSlot',
+          'booking-field-timeslot',
+          currentLang === 'en'
+            ? 'Please select a time slot.'
+            : currentLang === 'ua'
+            ? 'Оберіть бажаний час.'
+            : 'Veuillez sélectionner un créneau horaire.'
+        );
         return false;
       }
 
@@ -982,8 +1236,8 @@ export const BookingModal: React.FC<BookingModalProps> = ({
       const fullVehicleName = `${vehicleMakeInput.trim()} ${vehicleModelInput.trim()} ${vehicleYearInput.trim()}`.trim();
       const vehicleDesc = fullVehicleName || vehicleMakeModelInput.trim();
 
-      // Compile dynamic notes
-      const notesParts = [];
+      // Compile dynamic notes freshly from raw userNotesInput (prevents duplication on Back -> Next)
+      const notesParts: string[] = [];
       if (!WINTER_MODE && (hasAutoInCart || hasTruckInCart || vehicleMakeInput)) {
         notesParts.push(`Véhicule: [${vehicleCategoryInput === 'suv' ? 'VUS/SUV' : vehicleCategoryInput === 'truck_van' ? 'Camionnette/Van' : 'Auto/Berline'}] ${fullVehicleName}`);
       }
@@ -999,9 +1253,12 @@ export const BookingModal: React.FC<BookingModalProps> = ({
       if (hasTruckInCart) {
         notesParts.push(`Camion: ${truckDescInput.trim() || 'Camion'}`);
       }
-      if (formData.notes) {
-        notesParts.push(`Notes: ${formData.notes}`);
+      if (userNotesInput.trim()) {
+        notesParts.push(`Notes: ${userNotesInput.trim()}`);
       }
+
+      // Refresh clientRequestId when services/date/slot change for clean Square idempotency
+      clientRequestIdRef.current = `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
       setFormData(prev => ({
         ...prev,
@@ -1017,6 +1274,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
       setValidationError(null);
       setStep(4);
     } else if (step === 4) {
+      if (isSubmitting) return;
       // Final confirmation & submission directly to Square Bookings API
       setIsSubmitting(true);
       setSubmissionError(null);
@@ -1024,7 +1282,9 @@ export const BookingModal: React.FC<BookingModalProps> = ({
 
       try {
         const rawPostal = postalCodeInput.trim() || formData.confirmedPostalCode || formData.postalCode || formData.googlePostalCode || '';
+        const normalizedPostal = normalizeCanadianPostalCode(rawPostal);
         const fullVehicleName = `${vehicleMakeInput.trim()} ${vehicleModelInput.trim()} ${vehicleYearInput.trim()}`.trim();
+        const phoneCheck = normalizeCanadianPhoneClient(phoneInput.trim() || formData.clientPhone || '');
 
         const finalSubmissionData = {
           ...formData,
@@ -1035,15 +1295,21 @@ export const BookingModal: React.FC<BookingModalProps> = ({
           vehicleMakeModel: fullVehicleName || formData.vehicleMakeModel,
           bookingPhotos,
           clientName: clientName.trim() || formData.clientName,
-          clientPhone: phoneInput.trim() || formData.clientPhone,
+          clientPhone: phoneCheck.isValid ? phoneCheck.e164 : (phoneInput.trim() || formData.clientPhone),
           clientEmail: clientEmail.trim() || formData.clientEmail,
           serviceAddress: addressInput.trim() || formData.serviceAddress,
-          postalCode: rawPostal,
-          confirmedPostalCode: rawPostal,
-          postalCodeSource: formData.postalCodeSource || 'manual'
+          postalCode: normalizedPostal || rawPostal,
+          confirmedPostalCode: normalizedPostal || rawPostal,
+          postalCodeSource: formData.postalCodeSource || 'manual',
+          smsVerificationToken: smsVerificationToken || formData.smsVerificationToken
         };
 
-        const result = await submitRealSquareBooking(cart, finalSubmissionData, currentLang);
+        const result = await submitRealSquareBooking(
+          cart,
+          finalSubmissionData,
+          currentLang,
+          clientRequestIdRef.current
+        );
 
         if (result.success && result.bookingId) {
           setBookingResult(result);
@@ -1051,11 +1317,28 @@ export const BookingModal: React.FC<BookingModalProps> = ({
           setStep(5); // Success confirmation step
         } else {
           setIsSubmitting(false);
-          setSubmissionError(result.error || 'Erreur lors de la réservation sur Square.');
+          setSubmissionError(
+            result.error ||
+              (currentLang === 'en'
+                ? 'Unable to finalize booking right now. Please try again.'
+                : currentLang === 'ua'
+                ? 'Не вдалося завершити бронювання. Спробуйте ще раз.'
+                : 'Impossible de finaliser la réservation pour le moment. Veuillez réessayer.')
+          );
         }
       } catch (err: any) {
         setIsSubmitting(false);
-        setSubmissionError(err.message || 'Erreur de connexion avec le serveur.');
+        const rawMsg = typeof err?.message === 'string' ? err.message : '';
+        const isTechError = !rawMsg || /load failed|failed to fetch|networkerror|network request failed|timeout|aborted|econn|enotfound/i.test(rawMsg);
+        setSubmissionError(
+          !isTechError
+            ? rawMsg
+            : currentLang === 'en'
+            ? 'Connection to the booking server was interrupted. Please try again or call 873-657-5102.'
+            : currentLang === 'ua'
+            ? 'Звʼязок із сервером бронювання перервано. Спробуйте ще раз або зателефонуйте 873-657-5102.'
+            : 'La connexion au serveur de réservation a été interrompue. Veuillez réessayer ou appeler le 873-657-5102.'
+        );
       }
     }
   };
@@ -1274,13 +1557,9 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                 <span className="text-[10px] uppercase font-mono tracking-widest text-[#22C55E] font-bold block">
                   MAXEXPERT360 • SQUARE BOOKINGS API
                 </span>
-                {squareStatus && (
-                  <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
-                    squareStatus.configured
-                      ? 'bg-[#15341E] text-[#86EFAC] border border-[#22C55E]/40'
-                      : 'bg-[#2A1616] text-[#FCA5A5] border border-[#EF4444]/40'
-                  }`}>
-                    {squareStatus.configured ? '● Square Connecté' : '○ Configuration Token'}
+                {squareStatus && squareStatus.configured && (
+                  <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-[#15341E] text-[#86EFAC] border border-[#22C55E]/40">
+                    ● {currentLang === 'en' ? 'Square Connected' : currentLang === 'ua' ? 'Square Підключено' : 'Square Connecté'}
                   </span>
                 )}
               </div>
@@ -1315,8 +1594,10 @@ export const BookingModal: React.FC<BookingModalProps> = ({
             <button
               type="button"
               onClick={() => {
-                setValidationError(null);
-                setStep(2);
+                if (step > 2 || validateStep(1)) {
+                  setValidationError(null);
+                  setStep(2);
+                }
               }}
               className={`py-2.5 px-1 cursor-pointer transition-colors ${step === 2 ? 'text-[#22C55E] border-b-2 border-[#22C55E] bg-[#122416]' : 'text-[#6B7280] hover:text-white'}`}
             >
@@ -1325,8 +1606,12 @@ export const BookingModal: React.FC<BookingModalProps> = ({
             <button
               type="button"
               onClick={() => {
-                setValidationError(null);
-                setStep(3);
+                if (step > 3 || (validateStep(1) && validateStep(2))) {
+                  setValidationError(null);
+                  setStep(3);
+                } else if (!isPhoneVerified) {
+                  setStep(1);
+                }
               }}
               className={`py-2.5 px-1 cursor-pointer transition-colors ${step === 3 ? 'text-[#22C55E] border-b-2 border-[#22C55E] bg-[#122416]' : 'text-[#6B7280] hover:text-white'}`}
             >
@@ -1335,8 +1620,12 @@ export const BookingModal: React.FC<BookingModalProps> = ({
             <button
               type="button"
               onClick={() => {
-                setValidationError(null);
-                setStep(4);
+                if (validateStep(1) && validateStep(2) && validateStep(3)) {
+                  setValidationError(null);
+                  setStep(4);
+                } else if (!isPhoneVerified) {
+                  setStep(1);
+                }
               }}
               className={`py-2.5 px-1 cursor-pointer transition-colors ${step === 4 ? 'text-[#22C55E] border-b-2 border-[#22C55E] bg-[#122416]' : 'text-[#6B7280] hover:text-white'}`}
             >
@@ -1359,7 +1648,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
         )}
 
         {/* Modal Body */}
-        <div className="p-4 sm:p-6 max-h-[75vh] overflow-y-auto space-y-6">
+        <div className="p-4 sm:p-6 max-h-[75dvh] overflow-y-auto space-y-6">
 
           {/* ================= STEP 1: PHONE & SMS VERIFICATION ================= */}
           {step === 1 && (
@@ -1411,7 +1700,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                           onChange={(e) => handlePhoneInputChange(e.target.value)}
                           placeholder={t.phonePlaceholder}
                           disabled={isPhoneVerified}
-                          className={`w-full bg-[#080E0A] rounded-xl px-4 py-3 text-sm text-white focus:outline-none transition-all ${
+                          className={`w-full bg-[#080E0A] rounded-xl px-4 py-3 text-base sm:text-sm text-white focus:outline-none transition-all ${
                             isPhoneVerified
                               ? 'border border-[#22C55E] bg-[#09150C] text-[#86EFAC]'
                               : validationError?.field === 'phone'
@@ -1481,7 +1770,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                               }
                             }}
                             placeholder={t.codePlaceholder}
-                            className={`w-full bg-[#080E0A] rounded-xl px-4 py-3 text-sm text-white font-mono tracking-widest focus:outline-none transition-all ${
+                            className={`w-full bg-[#080E0A] rounded-xl px-4 py-3 text-base sm:text-sm text-white font-mono tracking-widest focus:outline-none transition-all ${
                               validationError?.field === 'smsCode'
                                 ? 'border-2 border-red-500 bg-red-950/20'
                                 : 'border border-[#203926] focus:border-[#22C55E]'
@@ -1521,12 +1810,35 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                         type="button"
                         onClick={() => {
                           setIsPhoneVerified(false);
+                          setSmsVerificationToken('');
                           setSmsSentNotice(null);
                           setSmsCodeInput('');
+                          setFormData(prev => ({ ...prev, smsVerificationToken: '' }));
                         }}
                         className="text-[10px] text-[#9CA3AF] hover:text-white underline cursor-pointer"
                       >
                         Modifier le numéro
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Fallback contact & Square portal option when SMS verification has an error */}
+                  {(validationError?.field === 'phone' || validationError?.field === 'smsCode') && (
+                    <div className="p-3 rounded-xl bg-[#0D1A10] border border-[#22C55E]/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <a
+                        href={`tel:${DYNASTIE_INFO.phones[0].raw}`}
+                        className="inline-flex items-center gap-1.5 font-mono font-bold text-[#86EFAC] hover:underline"
+                      >
+                        <Phone className="w-3.5 h-3.5 text-[#22C55E]" />
+                        <span>Max: 873-657-5102</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={handleOpenSquareFallback}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#22C55E] hover:bg-[#16A34A] text-black font-bold text-[11px] cursor-pointer transition-colors"
+                      >
+                        <span>{t.btnFallbackSquare}</span>
+                        <ExternalLink className="w-3 h-3" />
                       </button>
                     </div>
                   )}
@@ -1601,7 +1913,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                         if (validationError?.field === 'clientName') setValidationError(null);
                       }}
                       placeholder={t.namePlaceholder}
-                      className={`w-full bg-[#080E0A] rounded-xl pl-9 pr-3 py-3 text-sm text-white focus:outline-none transition-all ${
+                      className={`w-full bg-[#080E0A] rounded-xl pl-9 pr-3 py-3 text-base sm:text-sm text-white focus:outline-none transition-all ${
                         validationError?.field === 'clientName'
                           ? 'border-2 border-red-500 bg-red-950/20'
                           : 'border border-[#203926] focus:border-[#22C55E]'
@@ -1624,7 +1936,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                       value={clientEmail}
                       onChange={(e) => setClientEmail(e.target.value)}
                       placeholder={t.emailPlaceholder}
-                      className="w-full bg-[#080E0A] rounded-xl pl-9 pr-3 py-3 text-sm text-white border border-[#203926] focus:border-[#22C55E] focus:outline-none transition-all"
+                      className="w-full bg-[#080E0A] rounded-xl pl-9 pr-3 py-3 text-base sm:text-sm text-white border border-[#203926] focus:border-[#22C55E] focus:outline-none transition-all"
                     />
                   </div>
                 </div>
@@ -1673,7 +1985,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                     data-lpignore="true"
                     data-form-type="other"
                     placeholder={t.addressPlaceholder}
-                    className={`w-full bg-[#080E0A] rounded-xl pl-10 pr-10 py-3 text-sm text-white focus:outline-none transition-all ${
+                    className={`w-full bg-[#080E0A] rounded-xl pl-10 pr-10 py-3 text-base sm:text-sm text-white focus:outline-none transition-all ${
                       validationError?.field === 'serviceAddress'
                         ? 'border-2 border-red-500 bg-red-950/20'
                         : isAddressConfirmed
@@ -1707,10 +2019,6 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                         key={sug.placeId}
                         type="button"
                         onMouseDown={(e) => {
-                          e.preventDefault();
-                          handleSelectAddressSuggestion(sug);
-                        }}
-                        onTouchStart={(e) => {
                           e.preventDefault();
                           handleSelectAddressSuggestion(sug);
                         }}
@@ -1760,7 +2068,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                       }
                     }}
                     placeholder={t.postalCodePlaceholder}
-                    className={`w-40 bg-[#080E0A] rounded-xl px-4 py-2.5 text-sm text-white font-mono uppercase focus:outline-none transition-all ${
+                    className={`w-40 bg-[#080E0A] rounded-xl px-4 py-2.5 text-base sm:text-sm text-white font-mono uppercase focus:outline-none transition-all ${
                       validationError?.field === 'postalCode' || postalCodeErrorNotice
                         ? 'border-2 border-red-500 bg-red-950/20'
                         : postalCodeInput && validateCanadianPostalCode(postalCodeInput)
@@ -1926,6 +2234,19 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                     <span>{t.subtotalLabel}</span>
                     <span>{cart.subtotal} $ CAD</span>
                   </div>
+
+                  {cart.minimumAdjustment > 0 && (
+                    <div className="flex justify-between text-[#FACC15]">
+                      <span>
+                        {currentLang === 'en'
+                          ? 'Minimum mobile service adjustment :'
+                          : currentLang === 'ua'
+                          ? 'Мінімальне замовлення виїзду :'
+                          : 'Ajustement minimum de déplacement :'}
+                      </span>
+                      <span>+{cart.minimumAdjustment} $ CAD</span>
+                    </div>
+                  )}
 
                   <div className="flex justify-between text-[#9CA3AF]">
                     <span>{currentLang === 'fr' ? 'Durée totale estimée :' : currentLang === 'ua' ? 'Орієнтовний час :' : 'Estimated duration :'}</span>
@@ -2182,11 +2503,39 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                         <span>Recherche des disponibilités en direct sur Square...</span>
                       </div>
                     ) : squareAvailabilityChecked && squareAvailableSlots.length === 0 ? (
-                      <div className="p-3.5 rounded-xl bg-red-950/30 border border-red-500/50 text-xs text-red-200">
-                        <p className="font-semibold text-red-300">⚠️ Aucun créneau disponible pour cette date.</p>
-                        <p className="text-[11px] text-gray-300 mt-1">
-                          Tous les créneaux sont déjà réservés pour le {formData.preferredDate}. Veuillez choisir une autre date sur le calendrier.
+                      <div className="p-3.5 rounded-xl bg-red-950/30 border border-red-500/50 text-xs text-red-200 space-y-2.5">
+                        <p className="font-semibold text-red-300">
+                          ⚠️ {squareAvailabilityNotice ||
+                            (currentLang === 'en'
+                              ? 'No available time slots for this date.'
+                              : currentLang === 'ua'
+                              ? 'Немає вільних годин на цю дату.'
+                              : 'Aucun créneau disponible pour cette date.')}
                         </p>
+                        <p className="text-[11px] text-gray-300">
+                          {currentLang === 'en'
+                            ? `Please select another date on the calendar (${formData.preferredDate}) or use an option below:`
+                            : currentLang === 'ua'
+                            ? `Оберіть іншу дату в календарі (${formData.preferredDate}) або скористайтесь одним із варіантів нижче:`
+                            : `Veuillez choisir une autre date sur le calendrier (${formData.preferredDate}) ou utiliser une option ci-dessous :`}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <a
+                            href={`tel:${DYNASTIE_INFO.phones[0].raw}`}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D1A10] border border-[#22C55E]/40 text-[#86EFAC] font-mono font-bold text-[11px]"
+                          >
+                            <Phone className="w-3.5 h-3.5 text-[#22C55E]" />
+                            <span>873-657-5102</span>
+                          </a>
+                          <button
+                            type="button"
+                            onClick={handleOpenSquareFallback}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#22C55E] hover:bg-[#16A34A] text-black font-bold text-[11px] cursor-pointer transition-colors"
+                          >
+                            <span>{t.btnFallbackSquare}</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </button>
+                        </div>
                       </div>
                     ) : (
                       <div className="space-y-2">
@@ -2283,11 +2632,23 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                     <input type="file" accept="image/*" multiple className="hidden" onChange={e => { handleBookingPhotoFiles(e.target.files); e.currentTarget.value = ''; }} />
                   </label>
                 </div>
+                {isUploadingPhotos && (
+                  <p className="text-[11px] text-[#86EFAC] font-mono">
+                    {currentLang === 'en' ? 'Uploading photos securely...' : currentLang === 'ua' ? 'Завантаження фото...' : 'Envoi sécurisé des photos...'}
+                  </p>
+                )}
+                {photoUploadNotice && (
+                  <p className="text-[11px] text-amber-300 font-medium">{photoUploadNotice}</p>
+                )}
                 {bookingPhotos.length > 0 && (
                   <div className="grid grid-cols-5 gap-2">
                     {bookingPhotos.map((photo, index) => (
                       <div key={index} className="relative">
-                        <img src={photo} alt={`Booking ${index + 1}`} className="w-full aspect-square rounded-lg object-cover border border-[#203926]" />
+                        <img
+                          src={photo.startsWith('/api/') ? getApiUrl(photo) : photo}
+                          alt={`Booking ${index + 1}`}
+                          className="w-full aspect-square rounded-lg object-cover border border-[#203926]"
+                        />
                         <button type="button" onClick={() => setBookingPhotos(prev => prev.filter((_, i) => i !== index))} className="absolute -top-2 -right-2 w-6 h-6 rounded-full bg-[#1B0D0D] border border-red-500 text-red-300 text-xs">×</button>
                       </div>
                     ))}
@@ -2301,13 +2662,13 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                   {t.notesLabel}
                 </label>
                 <textarea
-                  value={formData.notes}
-                  onChange={(e) => setFormData(prev => ({ ...prev, notes: e.target.value }))}
+                  value={userNotesInput}
+                  onChange={(e) => setUserNotesInput(e.target.value)}
                   rows={2}
                   placeholder={WINTER_MODE
                     ? 'ex: Prise électrique disponible, tache de café sur le sofa...'
                     : 'ex: Prise électrique disponible, tache de café sur siège passager...'}
-                  className="w-full bg-[#080E0A] rounded-xl p-3 text-xs text-white border border-[#203926] focus:border-[#22C55E] focus:outline-none"
+                  className="w-full bg-[#080E0A] rounded-xl p-3 text-base sm:text-xs text-white border border-[#203926] focus:border-[#22C55E] focus:outline-none"
                 />
               </div>
 
@@ -2368,6 +2729,20 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                   ))}
                 </div>
 
+                {/* Minimum adjustment if applicable */}
+                {cart.minimumAdjustment > 0 && (
+                  <div className="flex justify-between items-center text-xs text-[#FACC15] pt-2 border-t border-[#18341E]">
+                    <span>
+                      {currentLang === 'en'
+                        ? 'Minimum mobile service adjustment :'
+                        : currentLang === 'ua'
+                        ? 'Мінімальне замовлення виїзду :'
+                        : 'Ajustement minimum de déplacement :'}
+                    </span>
+                    <span className="font-mono font-bold">+{cart.minimumAdjustment} $ CAD</span>
+                  </div>
+                )}
+
                 {/* Estimated Duration */}
                 <div className="flex justify-between items-center text-xs text-[#9CA3AF] pt-2 border-t border-[#18341E]">
                   <span>{currentLang === 'fr' ? 'Durée totale estimée :' : currentLang === 'ua' ? 'Орієнтовний час :' : 'Estimated total duration :'}</span>
@@ -2389,21 +2764,32 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                       <span>⚠️</span> {t.errorHeader}
                     </div>
                     <div className="text-red-200/90 leading-relaxed">{submissionError}</div>
-                    {(submissionError.includes('subscription') || submissionError.includes('Square API') || submissionError.includes('FORBIDDEN') || submissionError.includes('interdite')) && (
-                      <div className="pt-2 border-t border-red-800/60 space-y-2">
-                        <p className="text-[11px] text-gray-300">
-                          Vous pouvez également confirmer votre rendez-vous directement via la page sécurisée officielle Square :
-                        </p>
+                    <div className="pt-2 border-t border-red-800/60 space-y-2">
+                      <p className="text-[11px] text-gray-300">
+                        {currentLang === 'en'
+                          ? 'You can also confirm your appointment directly on the official Square booking page:'
+                          : currentLang === 'ua'
+                          ? 'Ви також можете підтвердити запис безпосередньо на офіційній сторінці Square:'
+                          : 'Vous pouvez également confirmer votre rendez-vous directement via la page sécurisée officielle Square :'}
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2">
                         <button
                           type="button"
                           onClick={openOfficialSquareBooking}
-                          className="w-full py-2.5 px-3 rounded-lg bg-[#22C55E] hover:bg-[#16A34A] text-black font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                          className="flex-1 py-2.5 px-3 rounded-lg bg-[#22C55E] hover:bg-[#16A34A] text-black font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                         >
-                          <span>Réserver sur la page officielle Square</span>
+                          <span>{t.btnFallbackSquare}</span>
                           <ExternalLink className="w-3.5 h-3.5" />
                         </button>
+                        <a
+                          href={`tel:${DYNASTIE_INFO.phones[0].raw}`}
+                          className="py-2.5 px-4 rounded-lg bg-[#0D1A10] border border-[#22C55E]/40 text-[#86EFAC] font-mono font-bold text-xs flex items-center justify-center gap-1.5"
+                        >
+                          <Phone className="w-3.5 h-3.5 text-[#22C55E]" />
+                          <span>873-657-5102</span>
+                        </a>
                       </div>
-                    )}
+                    </div>
                   </div>
                 )}
               </div>

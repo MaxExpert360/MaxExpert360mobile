@@ -49,9 +49,12 @@ export const ReviewsSection: React.FC<ReviewsSectionProps> = ({ currentLang }) =
   // Fetch approved reviews from server
   const fetchReviews = useCallback(async () => {
     setIsLoading(true);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
     try {
-      const res = await fetch(getApiUrl('/api/reviews'));
-      if (res.ok) {
+      const res = await fetch(getApiUrl('/api/reviews'), { signal: controller.signal });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
         const data = await res.json();
         if (data.success && Array.isArray(data.reviews)) {
           // Sort newest first
@@ -64,6 +67,7 @@ export const ReviewsSection: React.FC<ReviewsSectionProps> = ({ currentLang }) =
     } catch (err) {
       console.warn('[ReviewsSection] Erreur lors du chargement des avis serveur:', err);
     } finally {
+      clearTimeout(timer);
       setIsLoading(false);
     }
   }, []);
@@ -82,15 +86,18 @@ export const ReviewsSection: React.FC<ReviewsSectionProps> = ({ currentLang }) =
     const handleRefresh = () => {
       fetchReviews();
     };
-    window.addEventListener('approved_reviews_updated', handleRefresh);
-    window.addEventListener('open_reviews_form', () => {
+    const handleOpenForm = () => {
       setShowInlineForm(true);
       const el = document.getElementById('formulaire-avis');
       if (el) el.scrollIntoView({ behavior: 'smooth' });
-    });
+    };
+
+    window.addEventListener('approved_reviews_updated', handleRefresh);
+    window.addEventListener('open_reviews_form', handleOpenForm);
 
     return () => {
       window.removeEventListener('approved_reviews_updated', handleRefresh);
+      window.removeEventListener('open_reviews_form', handleOpenForm);
     };
   }, [fetchReviews]);
 

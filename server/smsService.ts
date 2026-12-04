@@ -1,3 +1,7 @@
+import crypto from 'crypto';
+
+export type SmsLang = 'fr' | 'ua' | 'en';
+
 export interface SmsSendResult {
   success: boolean;
   message: string;
@@ -11,12 +15,128 @@ export interface SmsVerifyResult {
   success: boolean;
   error?: string;
   normalizedPhone: string;
+  verificationToken?: string;
+}
+
+const SMS_MESSAGES = {
+  invalidPhone: {
+    fr: 'Veuillez entrer un numéro de téléphone canadien valide (ex: 819 555-1234).',
+    ua: 'Будь ласка, введіть коректний канадський номер телефону (напр. 819 555-1234).',
+    en: 'Please enter a valid Canadian phone number (e.g., 819 555-1234).'
+  },
+  cooldown: (secs: number) => ({
+    fr: `Veuillez patienter ${secs} secondes avant de demander un nouveau code.`,
+    ua: `Зачекайте ${secs} секунд перед повторним запитом коду.`,
+    en: `Please wait ${secs} seconds before requesting a new code.`
+  }),
+  rateLimit: {
+    fr: 'Trop de tentatives. Veuillez patienter quelques minutes ou appeler le 873-657-5102.',
+    ua: 'Забагато спроб. Зачекайте кілька хвилин або зателефонуйте 873-657-5102.',
+    en: 'Too many attempts. Please wait a few minutes or call 873-657-5102.'
+  },
+  serviceUnavailable: {
+    fr: 'La vérification par SMS est momentanément indisponible. Réessayez plus tard ou appelez-nous au 873-657-5102.',
+    ua: 'SMS-підтвердження тимчасово недоступне. Спробуйте пізніше або зателефонуйте 873-657-5102.',
+    en: 'SMS verification is temporarily unavailable. Please try again later or call 873-657-5102.'
+  },
+  sendFailed: {
+    fr: 'Impossible d’envoyer le code SMS pour le moment. Veuillez réessayer ou appeler le 873-657-5102.',
+    ua: 'Не вдалося надіслати SMS-код. Спробуйте ще раз або зателефонуйте 873-657-5102.',
+    en: 'Unable to send the SMS code right now. Please try again or call 873-657-5102.'
+  },
+  codeSent: (masked: string) => ({
+    fr: `Code envoyé au ${masked}`,
+    ua: `Код надіслано на ${masked}`,
+    en: `Code sent to ${masked}`
+  }),
+  codeResent: {
+    fr: 'Un nouveau code a été envoyé.',
+    ua: 'Новий код надіслано.',
+    en: 'A new verification code has been sent.'
+  },
+  codeFormat: {
+    fr: 'Le code de vérification doit comporter 6 chiffres.',
+    ua: 'Код підтвердження має містити 6 цифр.',
+    en: 'Verification code must be 6 digits.'
+  },
+  codeExpired: {
+    fr: 'Ce code a expiré. Veuillez demander un nouveau code.',
+    ua: 'Термін дії коду минув. Запросіть новий код.',
+    en: 'This code has expired. Please request a new code.'
+  },
+  codeIncorrect: {
+    fr: 'Le code de vérification est incorrect.',
+    ua: 'Неправильний код підтвердження.',
+    en: 'The verification code is incorrect.'
+  },
+  verifyFailed: {
+    fr: 'Impossible de vérifier le code pour le moment. Veuillez réessayer ou appeler le 873-657-5102.',
+    ua: 'Не вдалося перевірити код зараз. Спробуйте ще раз або зателефонуйте 873-657-5102.',
+    en: 'Unable to verify the code right now. Please try again or call 873-657-5102.'
+  }
+};
+
+function pickMsg(pair: { fr: string; ua: string; en: string }, lang: SmsLang = 'fr'): string {
+  return pair[lang] || pair.fr;
+}
+
+function localizedSmsError(message: string): Error & { isLocalized: boolean } {
+  const err = new Error(message) as Error & { isLocalized: boolean };
+  err.isLocalized = true;
+  return err;
 }
 
 export class SmsVerificationService {
   private verifiedSessions: Map<string, { verifiedAt: number; expiresAt: number }> = new Map();
   private lastSentAtPerPhone: Map<string, number> = new Map(); // e164 -> timestamp
   private rateLimitWindows: Map<string, number[]> = new Map(); // e164 -> timestamps
+  private ephemeralSecret = crypto.randomBytes(32).toString('hex');
+
+  private getSigningSecret(): string {
+    return (
+      process.env.GALLERY_SECRET_KEY?.trim() ||
+      process.env.TWILIO_AUTH_TOKEN?.trim() ||
+      process.env.ADMIN_SECRET_KEY?.trim() ||
+      this.ephemeralSecret
+    );
+  }
+
+  /**
+   * Generates a short-lived signed verification token (valid 2 hours) so Cloud Run multi-instance scaling works reliably.
+   */
+  public generateSignedVerificationToken(rawPhone: string): string {
+    const { valid, e164 } = this.normalizeCanadianPhone(rawPhone);
+    const target = valid && e164 ? e164 : String(rawPhone || '').trim();
+    const exp = Math.floor(Date.now() / 1000) + 2 * 3600;
+    const payload = `${target}.${exp}`;
+    const sig = crypto.createHmac('sha256', this.getSigningSecret()).update(payload).digest('hex');
+    return `sms_v1.${exp}.${sig}`;
+  }
+
+  /**
+   * Validates a previously issued SMS verification token for the given phone number.
+   */
+  public verifySignedVerificationToken(rawPhone: string, token?: string | null): boolean {
+    if (!token || typeof token !== 'string') return false;
+    const parts = token.trim().split('.');
+    if (parts.length !== 3 || parts[0] !== 'sms_v1') return false;
+    const exp = parseInt(parts[1], 10);
+    const providedSig = parts[2];
+    if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+
+    const { valid, e164 } = this.normalizeCanadianPhone(rawPhone);
+    if (!valid || !e164) return false;
+    const expectedSig = crypto
+      .createHmac('sha256', this.getSigningSecret())
+      .update(`${e164}.${exp}`)
+      .digest('hex');
+    if (providedSig.length !== expectedSig.length) return false;
+    try {
+      return crypto.timingSafeEqual(Buffer.from(providedSig), Buffer.from(expectedSig));
+    } catch {
+      return false;
+    }
+  }
 
   /**
    * Reads and inspects Twilio environment variables for Twilio Verify:
@@ -30,6 +150,7 @@ export class SmsVerificationService {
     authToken: string;
     verifyServiceSid: string;
     missingVars: string[];
+    formatWarnings: string[];
   } {
     const accountSid = process.env.TWILIO_ACCOUNT_SID?.trim() || '';
     const authToken = process.env.TWILIO_AUTH_TOKEN?.trim() || '';
@@ -40,13 +161,22 @@ export class SmsVerificationService {
     if (!authToken) missingVars.push('TWILIO_AUTH_TOKEN');
     if (!verifyServiceSid) missingVars.push('TWILIO_VERIFY_SERVICE_SID');
 
+    const formatWarnings: string[] = [];
+    if (accountSid && !accountSid.startsWith('AC')) {
+      formatWarnings.push('TWILIO_ACCOUNT_SID should start with AC');
+    }
+    if (verifyServiceSid && !verifyServiceSid.startsWith('VA')) {
+      formatWarnings.push('TWILIO_VERIFY_SERVICE_SID should start with VA');
+    }
+
     if (!accountSid || !authToken || !verifyServiceSid) {
       return {
         configured: false,
         accountSid: '',
         authToken: '',
         verifyServiceSid: '',
-        missingVars
+        missingVars,
+        formatWarnings
       };
     }
 
@@ -55,21 +185,22 @@ export class SmsVerificationService {
       accountSid,
       authToken,
       verifyServiceSid,
-      missingVars: []
+      missingVars: [],
+      formatWarnings
     };
   }
 
   /**
    * Normalizes and validates Canadian phone numbers to standard E.164 format (+18195551234)
    */
-  public normalizeCanadianPhone(rawPhone: string): {
+  public normalizeCanadianPhone(rawPhone: string, lang: SmsLang = 'fr'): {
     valid: boolean;
     e164: string;
     masked: string;
     error?: string;
   } {
     if (!rawPhone || typeof rawPhone !== 'string') {
-      return { valid: false, e164: '', masked: '', error: 'Veuillez entrer un numéro de téléphone canadien valide.' };
+      return { valid: false, e164: '', masked: '', error: pickMsg(SMS_MESSAGES.invalidPhone, lang) };
     }
 
     // Strip everything except digits
@@ -81,8 +212,8 @@ export class SmsVerificationService {
     } else if (digits.length === 11 && digits.startsWith('1')) {
       tenDigits = digits.substring(1);
     } else {
-      console.warn(`[Phone Normalization Error] Invalid length (${digits.length} digits) from input: "${rawPhone}"`);
-      return { valid: false, e164: '', masked: '', error: 'Veuillez entrer un numéro de téléphone canadien valide à 10 chiffres (ex: 819 555-1234).' };
+      console.warn(`[Phone Normalization Error] Invalid length (${digits.length} digits)`);
+      return { valid: false, e164: '', masked: '', error: pickMsg(SMS_MESSAGES.invalidPhone, lang) };
     }
 
     // Validate standard North American Numbering Plan (NANP) rules:
@@ -92,16 +223,13 @@ export class SmsVerificationService {
     const exchangeFirstDigit = parseInt(tenDigits.charAt(3), 10);
 
     if (areaFirstDigit < 2 || exchangeFirstDigit < 2) {
-      console.warn(`[Phone Normalization Error] Invalid NANP area/exchange code in: "${tenDigits}"`);
-      return { valid: false, e164: '', masked: '', error: 'Veuillez entrer un numéro de téléphone canadien valide.' };
+      console.warn('[Phone Normalization Error] Invalid NANP area/exchange code');
+      return { valid: false, e164: '', masked: '', error: pickMsg(SMS_MESSAGES.invalidPhone, lang) };
     }
 
     const e164 = `+1${tenDigits}`;
     const last4 = tenDigits.substring(6);
-    // Masked format for secure UI display: +1 (***) ***-1234
     const masked = `+1 (***) ***-${last4}`;
-
-    console.log(`[Phone Normalization] Input: "${rawPhone}" -> E.164: "${e164}", Masked: "${masked}"`);
 
     return {
       valid: true,
@@ -113,10 +241,10 @@ export class SmsVerificationService {
   /**
    * Starts an SMS verification via Twilio Verify API (v2) with channel="sms"
    */
-  public async sendVerificationCode(rawPhone: string, isResend = false): Promise<SmsSendResult> {
-    const { valid, e164, masked, error } = this.normalizeCanadianPhone(rawPhone);
+  public async sendVerificationCode(rawPhone: string, isResend = false, lang: SmsLang = 'fr'): Promise<SmsSendResult> {
+    const { valid, e164, masked, error } = this.normalizeCanadianPhone(rawPhone, lang);
     if (!valid || !e164) {
-      throw new Error(error || 'Veuillez entrer un numéro de téléphone canadien valide.');
+      throw localizedSmsError(error || pickMsg(SMS_MESSAGES.invalidPhone, lang));
     }
 
     const now = Date.now();
@@ -126,26 +254,26 @@ export class SmsVerificationService {
     const elapsed = Math.floor((now - lastSent) / 1000);
     const remainingCooldown = 60 - elapsed;
     if (lastSent > 0 && remainingCooldown > 0) {
-      console.warn(`[SMS Cooldown] Blocked repeated request for ${e164}. ${remainingCooldown}s remaining.`);
-      throw new Error(`Trop de tentatives. Veuillez attendre ${remainingCooldown} secondes avant de renvoyer un code.`);
+      throw localizedSmsError(pickMsg(SMS_MESSAGES.cooldown(remainingCooldown), lang));
     }
 
     // Check sliding window rate limit: max 5 requests per 15 minutes
     const timestamps = this.rateLimitWindows.get(e164) || [];
     const recentTimestamps = timestamps.filter(t => now - t < 15 * 60 * 1000);
     if (recentTimestamps.length >= 5) {
-      console.warn(`[SMS Rate Limit] Max 5 requests/15min exceeded for ${e164}`);
-      throw new Error('Trop de tentatives d’envoi de SMS. Veuillez attendre quelques minutes avant de réessayer.');
+      throw localizedSmsError(pickMsg(SMS_MESSAGES.rateLimit, lang));
     }
 
     const twilio = this.getTwilioConfig();
     if (!twilio.configured) {
       console.error(`[Twilio Verify] Unconfigured service. Missing environment variables: ${twilio.missingVars.join(', ')}`);
-      throw new Error(`Le service de vérification SMS n'est pas encore configuré sur le serveur (Variables manquantes : ${twilio.missingVars.join(', ')}).`);
+      throw localizedSmsError(pickMsg(SMS_MESSAGES.serviceUnavailable, lang));
+    }
+    if (twilio.formatWarnings.length > 0) {
+      console.warn('[Twilio Verify] Credential format warnings:', twilio.formatWarnings.join('; '));
     }
 
     try {
-      console.log(`[Twilio Verify] Initiating SMS verification for ${masked} via Service ${twilio.verifyServiceSid} (channel=sms)...`);
       const endpoint = `https://verify.twilio.com/v2/Services/${encodeURIComponent(twilio.verifyServiceSid)}/Verifications`;
       const basicAuth = Buffer.from(`${twilio.accountSid}:${twilio.authToken}`).toString('base64');
 
@@ -159,33 +287,33 @@ export class SmsVerificationService {
           'Authorization': `Basic ${basicAuth}`,
           'Content-Type': 'application/x-www-form-urlencoded'
         },
-        body: bodyParams.toString()
+        body: bodyParams.toString(),
+        signal: AbortSignal.timeout(10000)
       });
 
       const responseData: any = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        console.error(`[Twilio Verify] Verification dispatch failed (HTTP ${response.status}): Code=${responseData.code || 'N/A'}, Message=${responseData.message || 'N/A'}`);
+        console.error(`[Twilio Verify] Verification dispatch failed (HTTP ${response.status}): Code=${responseData.code || 'N/A'}, Msg=${responseData.message || 'N/A'}`);
 
-        if (response.status === 429 || responseData.code === 20429 || responseData.code === 60200 || responseData.code === 60203) {
-          throw new Error('Trop de tentatives. Veuillez attendre quelques minutes avant de réessayer.');
+        if (response.status === 401 || response.status === 403 || response.status === 404) {
+          throw localizedSmsError(pickMsg(SMS_MESSAGES.serviceUnavailable, lang));
+        } else if (response.status === 429 || responseData.code === 20429 || responseData.code === 60200 || responseData.code === 60203) {
+          throw localizedSmsError(pickMsg(SMS_MESSAGES.rateLimit, lang));
         } else if (responseData.code === 21211 || responseData.code === 21614 || responseData.code === 60202) {
-          throw new Error('Veuillez entrer un numéro de téléphone canadien valide.');
+          throw localizedSmsError(pickMsg(SMS_MESSAGES.invalidPhone, lang));
         } else {
-          throw new Error(responseData.message || 'Impossible d’envoyer le code pour le moment. Veuillez réessayer.');
+          throw localizedSmsError(pickMsg(SMS_MESSAGES.sendFailed, lang));
         }
       }
 
-      console.log(`[Twilio Verify] Verification code dispatched to ${masked} (Status: ${responseData.status}, SID: ${responseData.sid})`);
+      console.log(`[Twilio Verify] Verification code dispatched to ${masked} (Status: ${responseData.status})`);
     } catch (err: any) {
-      if (
-        err.message.includes('Trop de tentatives') ||
-        err.message.includes('numéro de téléphone canadien valide')
-      ) {
+      console.error('[Twilio Verify] Error dispatching SMS:', err?.message || err);
+      if (err?.isLocalized) {
         throw err;
       }
-      console.error('[Twilio Verify] Error dispatching SMS:', err.message);
-      throw new Error(err.message || 'Impossible d’envoyer le code pour le moment. Veuillez réessayer.');
+      throw localizedSmsError(pickMsg(SMS_MESSAGES.sendFailed, lang));
     }
 
     // Update timestamps on success
@@ -195,7 +323,7 @@ export class SmsVerificationService {
 
     return {
       success: true,
-      message: isResend ? 'Un nouveau code a été envoyé.' : `Code envoyé au ${masked}`,
+      message: isResend ? pickMsg(SMS_MESSAGES.codeResent, lang) : pickMsg(SMS_MESSAGES.codeSent(masked), lang),
       maskedPhone: masked,
       normalizedPhone: e164,
       cooldownSeconds: 60,
@@ -206,36 +334,36 @@ export class SmsVerificationService {
   /**
    * Verifies the OTP code submitted by customer using Twilio Verify API (status === "approved")
    */
-  public async verifyCode(rawPhone: string, inputCode: string): Promise<SmsVerifyResult> {
-    const { valid, e164, error } = this.normalizeCanadianPhone(rawPhone);
+  public async verifyCode(rawPhone: string, inputCode: string, lang: SmsLang = 'fr'): Promise<SmsVerifyResult> {
+    const { valid, e164, error } = this.normalizeCanadianPhone(rawPhone, lang);
     if (!valid || !e164) {
       return {
         success: false,
-        error: error || 'Veuillez entrer un numéro de téléphone canadien valide.',
+        error: error || pickMsg(SMS_MESSAGES.invalidPhone, lang),
         normalizedPhone: ''
       };
     }
 
-    const cleanCode = (inputCode || '').trim();
-    if (!cleanCode || cleanCode.length < 4) {
+    const cleanCode = (inputCode || '').replace(/\s+/g, '').trim();
+    if (!/^\d{4,10}$/.test(cleanCode)) {
       return {
         success: false,
-        error: 'Le code de vérification doit comporter 6 chiffres.',
+        error: pickMsg(SMS_MESSAGES.codeFormat, lang),
         normalizedPhone: e164
       };
     }
 
     const twilio = this.getTwilioConfig();
     if (!twilio.configured) {
+      console.error(`[Twilio Verify] Verify check aborted — missing: ${twilio.missingVars.join(', ')}`);
       return {
         success: false,
-        error: `Le service de vérification SMS n'est pas encore configuré sur le serveur (Variables manquantes : ${twilio.missingVars.join(', ')}).`,
+        error: pickMsg(SMS_MESSAGES.serviceUnavailable, lang),
         normalizedPhone: e164
       };
     }
 
     try {
-      console.log(`[Twilio Verify] Checking code for ${e164} via Service ${twilio.verifyServiceSid}...`);
       const endpoint = `https://verify.twilio.com/v2/Services/${encodeURIComponent(twilio.verifyServiceSid)}/VerificationCheck`;
       const basicAuth = Buffer.from(`${twilio.accountSid}:${twilio.authToken}`).toString('base64');
 
@@ -249,52 +377,57 @@ export class SmsVerificationService {
           'Authorization': `Basic ${basicAuth}`,
           'Content-Type': 'application/x-www-form-urlencoded'
         },
-        body: bodyParams.toString()
+        body: bodyParams.toString(),
+        signal: AbortSignal.timeout(10000)
       });
 
       const responseData: any = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        console.error(`[Twilio Verify] VerificationCheck failed (HTTP ${response.status}): Code=${responseData.code || 'N/A'}, Message=${responseData.message || 'N/A'}`);
+        console.error(`[Twilio Verify] VerificationCheck failed (HTTP ${response.status}): Code=${responseData.code || 'N/A'}`);
 
-        if (response.status === 404 || responseData.code === 20404 || responseData.code === 60200) {
+        if (response.status === 401 || response.status === 403) {
           return {
             success: false,
-            error: 'Ce code a expiré. Veuillez demander un nouveau code.',
+            error: pickMsg(SMS_MESSAGES.serviceUnavailable, lang),
+            normalizedPhone: e164
+          };
+        } else if (response.status === 404 || responseData.code === 20404 || responseData.code === 60200) {
+          return {
+            success: false,
+            error: pickMsg(SMS_MESSAGES.codeExpired, lang),
             normalizedPhone: e164
           };
         } else if (response.status === 429 || responseData.code === 60203 || responseData.code === 20429) {
           return {
             success: false,
-            error: 'Trop de tentatives. Veuillez attendre quelques minutes avant de réessayer.',
+            error: pickMsg(SMS_MESSAGES.rateLimit, lang),
             normalizedPhone: e164
           };
         } else {
           return {
             success: false,
-            error: 'Le code de vérification est incorrect.',
+            error: pickMsg(SMS_MESSAGES.codeIncorrect, lang),
             normalizedPhone: e164
           };
         }
       }
 
-      // Strict approval check: status must be "approved"
       if (responseData.status === 'approved') {
         this.verifiedSessions.set(e164, {
           verifiedAt: Date.now(),
           expiresAt: Date.now() + 60 * 60 * 1000 // 1-hour verified session
         });
 
-        console.log(`[Twilio Verify] Phone successfully verified with status 'approved': ${e164} (SID: ${responseData.sid})`);
         return {
           success: true,
-          normalizedPhone: e164
+          normalizedPhone: e164,
+          verificationToken: this.generateSignedVerificationToken(e164)
         };
       } else {
-        console.warn(`[Twilio Verify] Code not approved for ${e164} (Status: ${responseData.status})`);
         return {
           success: false,
-          error: 'Le code de vérification est incorrect.',
+          error: pickMsg(SMS_MESSAGES.codeIncorrect, lang),
           normalizedPhone: e164
         };
       }
@@ -302,7 +435,7 @@ export class SmsVerificationService {
       console.error('[Twilio Verify] VerificationCheck error:', err.message);
       return {
         success: false,
-        error: 'Impossible de vérifier le code pour le moment. Veuillez réessayer.',
+        error: pickMsg(SMS_MESSAGES.verifyFailed, lang),
         normalizedPhone: e164
       };
     }

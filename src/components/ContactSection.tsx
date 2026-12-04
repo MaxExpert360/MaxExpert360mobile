@@ -10,11 +10,14 @@ import {
   Truck,
   Facebook,
   Car,
-  ExternalLink
+  ExternalLink,
+  AlertCircle,
+  Loader2
 } from 'lucide-react';
 import { DYNASTIE_INFO } from '../data/dynastieData';
 import { Language } from '../types';
 import { WINTER_MODE } from '../config/winterMode';
+import { getApiUrl } from '../config/api';
 
 interface ContactSectionProps {
   currentLang: Language;
@@ -30,6 +33,8 @@ export const ContactSection: React.FC<ContactSectionProps> = ({ currentLang }) =
     message: ''
   });
   const [submitted, setSubmitted] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const t = {
     fr: {
@@ -95,10 +100,46 @@ export const ContactSection: React.FC<ContactSectionProps> = ({ currentLang }) =
     }
   }[currentLang];
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.name || !formData.phone) return;
-    setSubmitted(true);
+    if (!formData.name.trim() || !formData.phone.trim() || isSubmitting) return;
+    setSubmitError(null);
+    setIsSubmitting(true);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch(getApiUrl('/api/contact-request'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...formData,
+          source: 'contact_form',
+          language: currentLang
+        }),
+        signal: controller.signal
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('non-json');
+      }
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'failed');
+      }
+      setSubmitted(true);
+    } catch (err: any) {
+      const fallbackErr =
+        currentLang === 'en'
+          ? 'Unable to send your request right now. Please call or text Max directly at 873-657-5102.'
+          : currentLang === 'ua'
+          ? 'Не вдалося надіслати заявку зараз. Будь ласка, зателефонуйте або напишіть Максу напряму: 873-657-5102.'
+          : 'Impossible d’envoyer votre demande pour le moment. Veuillez appeler ou texter Max directement au 873-657-5102.';
+      setSubmitError(err?.message && !/non-json|failed|abort/i.test(err.message) ? err.message : fallbackErr);
+    } finally {
+      clearTimeout(timer);
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -313,11 +354,28 @@ export const ContactSection: React.FC<ContactSectionProps> = ({ currentLang }) =
                     />
                   </div>
 
+                  {submitError && (
+                    <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs space-y-2">
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+                        <span>{submitError}</span>
+                      </div>
+                      <a
+                        href={`tel:${DYNASTIE_INFO.phones[0].raw}`}
+                        className="inline-flex items-center gap-1.5 font-mono font-bold text-[#15803D] underline"
+                      >
+                        <Phone className="w-3.5 h-3.5" />
+                        <span>873-657-5102</span>
+                      </a>
+                    </div>
+                  )}
+
                   <button
                     type="submit"
-                    className="w-full py-3.5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] active:scale-95 text-white font-black text-xs uppercase tracking-widest transition-all flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-[#16A34A]/25 border border-[#16A34A]"
+                    disabled={isSubmitting}
+                    className="w-full py-3.5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 active:scale-95 text-white font-black text-xs uppercase tracking-widest transition-all flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-[#16A34A]/25 border border-[#16A34A]"
                   >
-                    <Send className="w-4 h-4" />
+                    {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
                     <span>{t.sendBtn}</span>
                   </button>
                 </form>

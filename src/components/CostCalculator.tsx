@@ -14,7 +14,10 @@ import {
   Armchair,
   Bed,
   PlusCircle,
-  AlertCircle
+  AlertCircle,
+  Trash2,
+  Ruler,
+  SlidersHorizontal
 } from 'lucide-react';
 import { 
   AutoCalculatorState, 
@@ -42,6 +45,19 @@ import {
   calculateServicePrice 
 } from '../config/promotions';
 import { WINTER_MODE } from '../config/winterMode';
+import {
+  CarpetMeasurementUnit,
+  CarpetInputMode,
+  CarpetRoomEntry,
+  UNIT_LABELS,
+  CARPET_PRICE_PER_SQ_FT,
+  STAIR_PRICE_PER_STEP,
+  convertDimensionValue,
+  calculateCarpetQuote,
+  formatAreaSqFt,
+  formatCadPrice,
+  parseStairsInput
+} from '../utils/carpetCalculator';
 
 interface CostCalculatorProps {
   currentLang: Language;
@@ -137,12 +153,64 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
   const [selectedFurniture, setSelectedFurniture] = useState<{ [id: string]: number }>({
     'sofa_3': 1
   });
-  const [carpetSqFt, setCarpetSqFt] = useState<number>(200);
-  const [carpetStairsCount, setCarpetStairsCount] = useState<number>(0);
+  const [carpetInputMode, setCarpetInputMode] = useState<CarpetInputMode>('manual');
+  const [carpetManualAreaInput, setCarpetManualAreaInput] = useState<string>('200');
+  const [carpetUnit, setCarpetUnit] = useState<CarpetMeasurementUnit>('in');
+  const [carpetRooms, setCarpetRooms] = useState<CarpetRoomEntry[]>([
+    { id: 'room_1', name: '', lengthInput: '', widthInput: '' }
+  ]);
+  const [carpetStairsInput, setCarpetStairsInput] = useState<string>('0');
   const [selectedMattress, setSelectedMattress] = useState<{ [id: string]: number }>({
     'queen': 1
   });
   const [selectedTruckId, setSelectedTruckId] = useState<string>('truck_sleeper');
+
+  const stairsParsed = useMemo(() => parseStairsInput(carpetStairsInput), [carpetStairsInput]);
+  const carpetStairsCount = stairsParsed.count;
+
+  const carpetQuote = useMemo(() => {
+    return calculateCarpetQuote({
+      mode: carpetInputMode,
+      manualAreaInput: carpetManualAreaInput,
+      unit: carpetUnit,
+      rooms: carpetRooms,
+      stairsCount: carpetStairsCount
+    });
+  }, [carpetInputMode, carpetManualAreaInput, carpetUnit, carpetRooms, carpetStairsCount]);
+
+  const carpetSqFt = carpetQuote.totalSqFt;
+
+  const handleCarpetUnitChange = (nextUnit: CarpetMeasurementUnit) => {
+    if (nextUnit === carpetUnit) return;
+    setCarpetRooms(prev =>
+      prev.map(room => ({
+        ...room,
+        lengthInput: convertDimensionValue(room.lengthInput, carpetUnit, nextUnit),
+        widthInput: convertDimensionValue(room.widthInput, carpetUnit, nextUnit)
+      }))
+    );
+    setCarpetUnit(nextUnit);
+  };
+
+  const handleAddCarpetRoom = () => {
+    setCarpetRooms(prev => [
+      ...prev,
+      {
+        id: `room_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: '',
+        lengthInput: '',
+        widthInput: ''
+      }
+    ]);
+  };
+
+  const handleUpdateCarpetRoom = (id: string, patch: Partial<CarpetRoomEntry>) => {
+    setCarpetRooms(prev => prev.map(r => (r.id === id ? { ...r, ...patch } : r)));
+  };
+
+  const handleRemoveCarpetRoom = (id: string) => {
+    setCarpetRooms(prev => prev.filter(r => r.id !== id));
+  };
 
   const t = {
     fr: {
@@ -161,6 +229,25 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       catSuv: 'VUS / SUV',
       catTruckVan: 'Camionnette / Van',
       carpetSlider: 'Superficie du tapis (pi²) à 0,30 $/pi² :',
+      carpetModeManual: 'Saisie manuelle (pi²)',
+      carpetModeDimensions: 'Par dimensions (L × l)',
+      carpetManualLabel: 'Superficie exacte (pi², décimales permises) :',
+      carpetManualPlaceholder: 'ex: 187.5',
+      carpetManualHint: 'Curseur rapide ou saisie libre exacte (sans arrondissement)',
+      carpetUnitLabel: 'Unité de mesure :',
+      carpetLengthLabel: 'Longueur',
+      carpetWidthLabel: 'Largeur',
+      carpetRoomDefault: (idx: number) => `Tapis / Pièce #${idx + 1}`,
+      carpetRoomNamePlaceholder: 'Nom (ex: Salon, Chambre) — facultatif',
+      carpetRoomAreaLabel: 'Superficie',
+      carpetRoomCostLabel: 'Coût',
+      carpetAddRoomBtn: 'Ajouter un tapis ou une pièce',
+      carpetDeleteRoom: 'Supprimer',
+      carpetNoRoomsHint: 'Aucun tapis ou pièce ajouté pour le moment.',
+      carpetTotalAreaLabel: 'Superficie totale calculée :',
+      carpetAreaCostLabel: 'Coût de la superficie :',
+      carpetErrNegative: 'La valeur ne peut pas être négative.',
+      carpetErrInvalid: 'Veuillez entrer un nombre valide (ex: 187.5 ou 187,5).',
       stairsLabel: "Marches d'escalier moquettées (6,00 $ / marche - marches et contremarches) :",
       summaryTitle: 'Votre estimation instantanée',
       selectedPackageLabel: 'Forfait sélectionné',
@@ -193,6 +280,25 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       catSuv: 'Кросовер / VUS',
       catTruckVan: 'Пікап / Вен',
       carpetSlider: 'Площа килима (кв.фути) по 0,30 $/кв.ф :',
+      carpetModeManual: 'Ручне введення (pi²)',
+      carpetModeDimensions: 'За розмірами (Д × Ш)',
+      carpetManualLabel: 'Точна площа (pi², можна з десятковими) :',
+      carpetManualPlaceholder: 'напр: 187.5',
+      carpetManualHint: 'Зручний повзунок або точне введення вручну (без округлення)',
+      carpetUnitLabel: 'Одиниця вимірювання :',
+      carpetLengthLabel: 'Довжина (Longueur)',
+      carpetWidthLabel: 'Ширина (Largeur)',
+      carpetRoomDefault: (idx: number) => `Килим / Кімната #${idx + 1}`,
+      carpetRoomNamePlaceholder: 'Назва (напр. Вітальня) — необовʼязково',
+      carpetRoomAreaLabel: 'Площа',
+      carpetRoomCostLabel: 'Вартість',
+      carpetAddRoomBtn: 'Ajouter un tapis ou une pièce · Додати килим або кімнату',
+      carpetDeleteRoom: 'Видалити',
+      carpetNoRoomsHint: 'Ще не додано жодного килима чи кімнати.',
+      carpetTotalAreaLabel: 'Загальна підсумована площа :',
+      carpetAreaCostLabel: 'Вартість площі :',
+      carpetErrNegative: 'Значення не може бути відʼємним.',
+      carpetErrInvalid: 'Введіть коректне число (напр. 187.5 або 187,5).',
       stairsLabel: 'Килимові сходинки (6,00 $ за сходинку - сходинки та підсходинки) :',
       summaryTitle: 'Ваш Розрахунок Вартості',
       selectedPackageLabel: 'Обраний пакет',
@@ -225,6 +331,25 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       catSuv: 'SUV / Crossover',
       catTruckVan: 'Truck / Van',
       carpetSlider: 'Carpet area (sq.ft) at $0.30/sq.ft :',
+      carpetModeManual: 'Manual area (sq.ft)',
+      carpetModeDimensions: 'By dimensions (L × W)',
+      carpetManualLabel: 'Exact area (sq.ft, decimals allowed) :',
+      carpetManualPlaceholder: 'e.g. 187.5',
+      carpetManualHint: 'Quick slider or exact decimal input (no rounding or limits)',
+      carpetUnitLabel: 'Measurement unit :',
+      carpetLengthLabel: 'Length (Longueur)',
+      carpetWidthLabel: 'Width (Largeur)',
+      carpetRoomDefault: (idx: number) => `Carpet / Room #${idx + 1}`,
+      carpetRoomNamePlaceholder: 'Label (e.g. Living Room) — optional',
+      carpetRoomAreaLabel: 'Area',
+      carpetRoomCostLabel: 'Cost',
+      carpetAddRoomBtn: 'Ajouter un tapis ou une pièce · Add carpet or room',
+      carpetDeleteRoom: 'Remove',
+      carpetNoRoomsHint: 'No carpets or rooms added yet.',
+      carpetTotalAreaLabel: 'Total summed area :',
+      carpetAreaCostLabel: 'Area cost :',
+      carpetErrNegative: 'Value cannot be negative.',
+      carpetErrInvalid: 'Please enter a valid number (e.g. 187.5 or 187,5).',
       stairsLabel: 'Carpeted stairs ($6.00 / step - steps and risers) :',
       summaryTitle: 'Your Instant Estimate',
       selectedPackageLabel: 'Selected Package',
@@ -272,9 +397,7 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       duration = currentLang === 'fr' ? '1 h 30 min à 3 h' : '1.5 - 3 h';
     } else if (activeTab === 'carpet') {
       mainName = currentLang === 'fr' ? 'Nettoyage Tapis & Escaliers' : currentLang === 'ua' ? 'Хімчистка килимів та сходів' : 'Carpet & Stairs Deep Extraction';
-      const carpetCost = Math.round(carpetSqFt * 0.30 * 100) / 100;
-      const stairsCost = Math.round(carpetStairsCount * 6.00 * 100) / 100;
-      basePrice = Math.round((carpetCost + stairsCost) * 100) / 100;
+      basePrice = carpetQuote.subtotalBeforeMinimum;
       duration = currentLang === 'fr' ? '1 h à 2 h 30 min' : '1 - 2.5 h';
     } else if (activeTab === 'mattress') {
       mainName = currentLang === 'fr' ? 'Désinfection & Nettoyage Matelas' : currentLang === 'ua' ? 'Хімчистка та дезінфекція матраців' : 'Mattress Deep Sanitization';
@@ -291,9 +414,9 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       duration = currentLang === 'fr' ? '2 h 30 min à 4 h' : '2.5 - 4 h';
     }
 
-    const calculatedTotal = basePrice + extrasSum;
-    const finalDisplayTotal = calculatedTotal;
-    const hasMinApplied = false;
+    const calculatedTotal = Math.round((basePrice + extrasSum) * 100) / 100;
+    const hasMinApplied = activeTab === 'carpet' && calculatedTotal > 0 && calculatedTotal < 80;
+    const finalDisplayTotal = hasMinApplied ? 80 : calculatedTotal;
 
     return {
       mainName,
@@ -305,7 +428,7 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       hasMinApplied,
       duration
     };
-  }, [activeTab, calcState, selectedFurniture, carpetSqFt, carpetStairsCount, selectedMattress, selectedTruckId, currentLang]);
+  }, [activeTab, calcState, selectedFurniture, carpetQuote, selectedMattress, selectedTruckId, currentLang]);
 
   // Compute unified BookingCart
   const currentCart = useMemo<BookingCart>(() => {
@@ -377,28 +500,47 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
         }
       });
     } else if (activeTab === 'carpet') {
-      if (carpetSqFt > 0) {
-        const carpetCost = Math.round(carpetSqFt * 0.30);
+      const formattedArea = formatAreaSqFt(carpetQuote.totalSqFt);
+      const unitShort = UNIT_LABELS[carpetUnit].short;
+      const roomBreakdownFr =
+        carpetInputMode === 'dimensions'
+          ? carpetQuote.calculatedRooms
+              .filter(r => r.areaSqFt > 0)
+              .map((r, idx) => {
+                const label = r.name?.trim() || `Pièce ${idx + 1}`;
+                return `${label} (${r.lengthParsed.value}×${r.widthParsed.value} ${unitShort} = ${formatAreaSqFt(r.areaSqFt)} pi²)`;
+              })
+              .join(', ')
+          : '';
+
+      if (carpetQuote.totalSqFt > 0) {
+        const carpetCost = carpetQuote.areaCost;
         items.push({
           id: 'carpet_sqft',
           category: 'carpet',
           name: {
-            fr: `Nettoyage Tapis & Moquette (${carpetSqFt} pi²)`,
-            ua: `Хімчистка килима (${carpetSqFt} кв.фут)`,
-            en: `Carpet Deep Cleaning (${carpetSqFt} sq.ft)`
+            fr: `Nettoyage Tapis & Moquette (${formattedArea} pi²)`,
+            ua: `Хімчистка килима (${formattedArea} кв.фут)`,
+            en: `Carpet Deep Cleaning (${formattedArea} sq.ft)`
           },
           details: {
-            fr: `${carpetSqFt} pi² à 0,30 $/pi²`,
-            ua: `${carpetSqFt} кв.ф по 0,30 $/кв.ф`,
-            en: `${carpetSqFt} sq.ft at $0.30/sq.ft`
+            fr: roomBreakdownFr
+              ? `${formattedArea} pi² à 0,30 $/pi² • ${roomBreakdownFr}`
+              : `${formattedArea} pi² à 0,30 $/pi²`,
+            ua: roomBreakdownFr
+              ? `${formattedArea} кв.ф по 0,30 $/кв.ф • ${roomBreakdownFr}`
+              : `${formattedArea} кв.ф по 0,30 $/кв.ф`,
+            en: roomBreakdownFr
+              ? `${formattedArea} sq.ft at $0.30/sq.ft • ${roomBreakdownFr}`
+              : `${formattedArea} sq.ft at $0.30/sq.ft`
           },
           quantity: 1,
           unitPrice: carpetCost,
           totalPrice: carpetCost
         });
       }
-      if (carpetStairsCount > 0) {
-        const stairsTotal = Math.round(carpetStairsCount * 6.00 * 100) / 100;
+      if (carpetQuote.cleanStairs > 0) {
+        const stairsTotal = carpetQuote.stairsCost;
         items.push({
           id: 'carpet_stairs',
           category: 'carpet',
@@ -408,12 +550,12 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
             en: 'Carpeted stairs (steps)'
           },
           details: {
-            fr: `${carpetStairsCount} marche(s) à 6,00 $/marche (marches et contremarches)`,
-            ua: `${carpetStairsCount} сходинок(ки) по 6,00 $/сходинка (сходинки та підсходинки)`,
-            en: `${carpetStairsCount} step(s) at $6.00/step (steps and risers)`
+            fr: `${carpetQuote.cleanStairs} marche(s) à 6,00 $/marche (marches et contremarches)`,
+            ua: `${carpetQuote.cleanStairs} сходинок(ки) по 6,00 $/сходинка (сходинки та підсходинки)`,
+            en: `${carpetQuote.cleanStairs} step(s) at $6.00/step (steps and risers)`
           },
-          quantity: carpetStairsCount,
-          unitPrice: 6.00,
+          quantity: carpetQuote.cleanStairs,
+          unitPrice: STAIR_PRICE_PER_STEP,
           totalPrice: stairsTotal
         });
       }
@@ -454,7 +596,7 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
     }
 
     return calculateCartSummary(items, activeTab);
-  }, [activeTab, calcState, selectedFurniture, carpetSqFt, carpetStairsCount, selectedMattress, selectedTruckId]);
+  }, [activeTab, calcState, selectedFurniture, carpetQuote, carpetInputMode, carpetUnit, selectedMattress, selectedTruckId]);
 
   // Keep parent cart state in sync without stale calcState loop
   React.useEffect(() => {
@@ -498,10 +640,42 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
   };
 
   const handleBook = () => {
+    const unitShort = UNIT_LABELS[carpetUnit].short;
+    const roomSummaryParts =
+      carpetInputMode === 'dimensions'
+        ? carpetQuote.calculatedRooms
+            .filter(r => r.areaSqFt > 0)
+            .map((r, idx) => {
+              const label = r.name?.trim() || `Tapis/Pièce ${idx + 1}`;
+              return `${label}: ${r.lengthParsed.value}×${r.widthParsed.value} ${unitShort} (${formatAreaSqFt(r.areaSqFt)} pi²)`;
+            })
+        : [];
+    const carpetDetailsSummaryParts: string[] = [];
+    if (carpetQuote.totalSqFt > 0) {
+      carpetDetailsSummaryParts.push(
+        `Superficie : ${formatAreaSqFt(carpetQuote.totalSqFt)} pi²${roomSummaryParts.length > 0 ? ` [${roomSummaryParts.join(' ; ')}]` : ''}`
+      );
+    }
+    if (carpetQuote.cleanStairs > 0) {
+      carpetDetailsSummaryParts.push(`Escaliers : ${carpetQuote.cleanStairs} marche(s)`);
+    }
+
+    const enrichedState: AutoCalculatorState =
+      activeTab === 'carpet'
+        ? {
+            ...calcState,
+            carpetSqFt: carpetQuote.totalSqFt,
+            carpetStairsCount: carpetQuote.cleanStairs,
+            carpetInputMode,
+            carpetUnit,
+            carpetDetailsSummary: carpetDetailsSummaryParts.join(' | ')
+          }
+        : calcState;
+
     if (onOpenBookingWithCart) {
-      onOpenBookingWithCart(currentCart, calcState);
+      onOpenBookingWithCart(currentCart, enrichedState);
     } else if (onOpenBookingWithDetails) {
-      onOpenBookingWithDetails(calcState, calculation.finalDisplayTotal);
+      onOpenBookingWithDetails(enrichedState, calculation.finalDisplayTotal);
     }
   };
 
@@ -856,31 +1030,294 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
 
             {/* TAB 3: CARPETS & STAIRS */}
             {activeTab === 'carpet' && (
-              <div className="bg-[#F8FCF9] border border-[#D5EAD9] rounded-2xl p-5 sm:p-6 space-y-6 animate-fade-in shadow-xs">
-                <div className="space-y-3">
-                  <div className="flex justify-between items-center text-xs">
-                    <span className="text-[#0D2818] font-bold uppercase">{t.carpetSlider}</span>
-                    <span className="text-[#15803D] font-mono font-black text-sm bg-white px-3 py-1 rounded border border-[#BEE7CB]">
-                      {carpetSqFt} pi² ({Math.round(carpetSqFt * 0.30)} $)
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min="50"
-                    max="1500"
-                    step="25"
-                    value={carpetSqFt}
-                    onChange={(e) => setCarpetSqFt(parseInt(e.target.value))}
-                    className="w-full cursor-pointer accent-[#16A34A]"
-                  />
-                  <div className="flex justify-between text-[10px] text-[#527964] font-mono">
-                    <span>50 pi² (15 $)</span>
-                    <span>500 pi² (150 $)</span>
-                    <span>1500 pi² (450 $)</span>
-                  </div>
+              <div className="bg-[#F8FCF9] border border-[#D5EAD9] rounded-2xl p-4 sm:p-6 space-y-5 animate-fade-in shadow-xs">
+
+                {/* Mode Switcher: Manual sq.ft vs Automatic by dimensions */}
+                <div className="grid grid-cols-2 gap-2 p-1.5 rounded-xl bg-white border border-[#D5EAD9]">
+                  <button
+                    type="button"
+                    onClick={() => setCarpetInputMode('manual')}
+                    className={`py-2.5 px-3 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                      carpetInputMode === 'manual'
+                        ? 'bg-[#16A34A] text-white shadow-sm'
+                        : 'text-[#3E6552] hover:bg-[#F4FAF6] hover:text-[#0D2818]'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{t.carpetModeManual}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCarpetInputMode('dimensions')}
+                    className={`py-2.5 px-3 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                      carpetInputMode === 'dimensions'
+                        ? 'bg-[#16A34A] text-white shadow-sm'
+                        : 'text-[#3E6552] hover:bg-[#F4FAF6] hover:text-[#0D2818]'
+                    }`}
+                  >
+                    <Ruler className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{t.carpetModeDimensions}</span>
+                  </button>
                 </div>
 
-                <div className="pt-4 border-t border-[#EAF5ED] flex items-center justify-between">
+                {/* MODE 1: MANUAL SQ.FT (Slider + Exact Decimal Input without rounding or limits) */}
+                {carpetInputMode === 'manual' && (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap justify-between items-center gap-2 text-xs">
+                      <span className="text-[#0D2818] font-bold uppercase">{t.carpetSlider}</span>
+                      <span className="text-[#15803D] font-mono font-black text-sm bg-white px-3 py-1 rounded border border-[#BEE7CB]">
+                        {formatAreaSqFt(carpetQuote.manualSqFt)} pi² ({formatCadPrice(carpetQuote.areaCost)} $)
+                      </span>
+                    </div>
+
+                    <input
+                      type="range"
+                      min="50"
+                      max="1500"
+                      step="25"
+                      value={Math.min(1500, Math.max(50, carpetQuote.manualSqFt || 50))}
+                      onChange={(e) => setCarpetManualAreaInput(e.target.value)}
+                      className="w-full cursor-pointer accent-[#16A34A]"
+                    />
+                    <div className="flex justify-between text-[10px] text-[#527964] font-mono">
+                      <span>50 pi² (15 $)</span>
+                      <span>500 pi² (150 $)</span>
+                      <span>1500 pi² (450 $)</span>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl bg-white border border-[#D5EAD9] space-y-2">
+                      <label
+                        htmlFor="carpet-manual-sqft-input"
+                        className="block text-xs font-bold text-[#0D2818]"
+                      >
+                        {t.carpetManualLabel}
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          id="carpet-manual-sqft-input"
+                          type="text"
+                          inputMode="decimal"
+                          value={carpetManualAreaInput}
+                          onChange={(e) => setCarpetManualAreaInput(e.target.value)}
+                          placeholder={t.carpetManualPlaceholder}
+                          className={`flex-1 min-w-0 bg-[#F8FCF9] rounded-xl px-3.5 py-2.5 text-base sm:text-sm font-mono font-bold text-[#0D2818] focus:outline-none transition-all ${
+                            !carpetQuote.manualParsed.isValid
+                              ? 'border-2 border-red-500 bg-red-50'
+                              : 'border border-[#C6ECCF] focus:border-[#16A34A] focus:bg-white'
+                          }`}
+                        />
+                        <span className="text-xs font-mono font-bold text-[#15803D] bg-[#EAF6EE] px-3 py-2.5 rounded-xl border border-[#BEE7CB] shrink-0">
+                          pi²
+                        </span>
+                      </div>
+                      {!carpetQuote.manualParsed.isValid ? (
+                        <p className="text-[11px] font-semibold text-red-600 flex items-center gap-1">
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {carpetQuote.manualParsed.errorCode === 'negative'
+                              ? t.carpetErrNegative
+                              : t.carpetErrInvalid}
+                          </span>
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-[#4F7A64]">{t.carpetManualHint}</p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* MODE 2: AUTOMATIC BY DIMENSIONS (Multi-room + Unit Conversion) */}
+                {carpetInputMode === 'dimensions' && (
+                  <div className="space-y-4">
+                    {/* Unit Selector (Default: Pouces / in) */}
+                    <div className="space-y-2">
+                      <span className="block text-xs font-bold text-[#0D2818] uppercase">
+                        {t.carpetUnitLabel}
+                      </span>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        {(['in', 'ft', 'cm', 'm'] as CarpetMeasurementUnit[]).map((unitKey) => {
+                          const isSelected = carpetUnit === unitKey;
+                          const label = UNIT_LABELS[unitKey][currentLang] || UNIT_LABELS[unitKey].fr;
+                          return (
+                            <button
+                              key={unitKey}
+                              type="button"
+                              onClick={() => handleCarpetUnitChange(unitKey)}
+                              className={`py-2 px-2.5 rounded-xl border text-xs font-bold transition-all cursor-pointer text-center ${
+                                isSelected
+                                  ? 'bg-[#16A34A] border-[#16A34A] text-white shadow-xs'
+                                  : 'bg-white border-[#D5EAD9] text-[#3E6552] hover:border-[#16A34A] hover:text-[#0D2818]'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Dynamic Rooms / Carpets List */}
+                    <div className="space-y-3">
+                      {carpetQuote.calculatedRooms.length === 0 ? (
+                        <div className="p-4 rounded-xl bg-white border border-dashed border-[#BEE7CB] text-center space-y-2">
+                          <p className="text-xs text-[#4F7A64]">{t.carpetNoRoomsHint}</p>
+                        </div>
+                      ) : (
+                        carpetQuote.calculatedRooms.map((room, index) => {
+                          const unitShort = UNIT_LABELS[carpetUnit].short;
+                          return (
+                            <div
+                              key={room.id}
+                              className="p-3.5 sm:p-4 rounded-xl bg-white border border-[#D5EAD9] space-y-3 shadow-2xs"
+                            >
+                              {/* Room Header & Delete Button */}
+                              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#F0F7F2]">
+                                <div className="flex items-center gap-2 min-w-0 flex-1">
+                                  <span className="text-xs font-black uppercase text-[#15803D] shrink-0">
+                                    {t.carpetRoomDefault(index)}
+                                  </span>
+                                  <input
+                                    type="text"
+                                    value={room.name || ''}
+                                    onChange={(e) => handleUpdateCarpetRoom(room.id, { name: e.target.value })}
+                                    placeholder={t.carpetRoomNamePlaceholder}
+                                    className="min-w-0 flex-1 bg-transparent border-b border-transparent focus:border-[#BEE7CB] text-xs text-[#0D2818] placeholder-[#84A995] focus:outline-none py-0.5"
+                                  />
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveCarpetRoom(room.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 text-[11px] font-bold transition-colors cursor-pointer shrink-0"
+                                  aria-label={t.carpetDeleteRoom}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>{t.carpetDeleteRoom}</span>
+                                </button>
+                              </div>
+
+                              {/* Length & Width Fields */}
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div>
+                                  <label
+                                    htmlFor={`carpet-length-${room.id}`}
+                                    className="block text-[11px] font-bold text-[#3E6552] mb-1 uppercase"
+                                  >
+                                    {t.carpetLengthLabel} ({unitShort})
+                                  </label>
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      id={`carpet-length-${room.id}`}
+                                      type="text"
+                                      inputMode="decimal"
+                                      value={room.lengthInput}
+                                      onChange={(e) =>
+                                        handleUpdateCarpetRoom(room.id, { lengthInput: e.target.value })
+                                      }
+                                      placeholder={carpetUnit === 'in' ? 'ex: 200' : carpetUnit === 'ft' ? 'ex: 12' : carpetUnit === 'cm' ? 'ex: 300' : 'ex: 3.5'}
+                                      className={`w-full min-w-0 bg-[#F8FCF9] rounded-xl px-3 py-2 text-base sm:text-sm font-mono font-bold text-[#0D2818] focus:outline-none transition-all ${
+                                        !room.lengthParsed.isValid
+                                          ? 'border-2 border-red-500 bg-red-50'
+                                          : 'border border-[#C6ECCF] focus:border-[#16A34A] focus:bg-white'
+                                      }`}
+                                    />
+                                    <span className="text-xs font-mono font-bold text-[#15803D] bg-[#EAF6EE] px-2.5 py-2 rounded-lg border border-[#BEE7CB] shrink-0">
+                                      {unitShort}
+                                    </span>
+                                  </div>
+                                  {!room.lengthParsed.isValid && (
+                                    <p className="text-[11px] font-semibold text-red-600 mt-1">
+                                      {room.lengthParsed.errorCode === 'negative'
+                                        ? t.carpetErrNegative
+                                        : t.carpetErrInvalid}
+                                    </p>
+                                  )}
+                                </div>
+
+                                <div>
+                                  <label
+                                    htmlFor={`carpet-width-${room.id}`}
+                                    className="block text-[11px] font-bold text-[#3E6552] mb-1 uppercase"
+                                  >
+                                    {t.carpetWidthLabel} ({unitShort})
+                                  </label>
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      id={`carpet-width-${room.id}`}
+                                      type="text"
+                                      inputMode="decimal"
+                                      value={room.widthInput}
+                                      onChange={(e) =>
+                                        handleUpdateCarpetRoom(room.id, { widthInput: e.target.value })
+                                      }
+                                      placeholder={carpetUnit === 'in' ? 'ex: 135' : carpetUnit === 'ft' ? 'ex: 10' : carpetUnit === 'cm' ? 'ex: 250' : 'ex: 2.5'}
+                                      className={`w-full min-w-0 bg-[#F8FCF9] rounded-xl px-3 py-2 text-base sm:text-sm font-mono font-bold text-[#0D2818] focus:outline-none transition-all ${
+                                        !room.widthParsed.isValid
+                                          ? 'border-2 border-red-500 bg-red-50'
+                                          : 'border border-[#C6ECCF] focus:border-[#16A34A] focus:bg-white'
+                                      }`}
+                                    />
+                                    <span className="text-xs font-mono font-bold text-[#15803D] bg-[#EAF6EE] px-2.5 py-2 rounded-lg border border-[#BEE7CB] shrink-0">
+                                      {unitShort}
+                                    </span>
+                                  </div>
+                                  {!room.widthParsed.isValid && (
+                                    <p className="text-[11px] font-semibold text-red-600 mt-1">
+                                      {room.widthParsed.errorCode === 'negative'
+                                        ? t.carpetErrNegative
+                                        : t.carpetErrInvalid}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* Per-Room Area & Cost Readout */}
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#F0F7F2] text-xs">
+                                <span className="text-[#4F7A64] font-semibold">
+                                  {t.carpetRoomAreaLabel} :{' '}
+                                  <strong className="font-mono text-[#0D2818]">
+                                    {formatAreaSqFt(room.areaSqFt)} pi²
+                                  </strong>
+                                </span>
+                                <span className="text-[#15803D] font-mono font-black bg-[#EAF6EE] px-2.5 py-1 rounded border border-[#BEE7CB]">
+                                  {t.carpetRoomCostLabel} : {formatCadPrice(room.costCad)} $ CAD
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {/* Add Unlimited Rooms / Carpets Button */}
+                    <button
+                      type="button"
+                      onClick={handleAddCarpetRoom}
+                      className="w-full py-2.5 px-4 rounded-xl bg-[#EAF6EE] hover:bg-[#DCF2E2] text-[#15803D] border border-[#16A34A]/50 font-bold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer shadow-2xs"
+                    >
+                      <PlusCircle className="w-4 h-4 shrink-0" />
+                      <span>{t.carpetAddRoomBtn}</span>
+                    </button>
+
+                    {/* Combined Total Area & Cost Summary Bar */}
+                    <div className="p-3.5 rounded-xl bg-[#EAF6EE] border border-[#BEE7CB] flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div>
+                        <span className="text-[#3E6552] font-bold block">{t.carpetTotalAreaLabel}</span>
+                        <span className="font-mono font-black text-base text-[#0D2818]">
+                          {formatAreaSqFt(carpetQuote.dimensionsSqFt)} pi²
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-[#3E6552] font-bold block">{t.carpetAreaCostLabel}</span>
+                        <span className="font-mono font-black text-base text-[#15803D]">
+                          {formatCadPrice(carpetQuote.areaCost)} $ CAD
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Stairs Counter (6.00 CAD / step) */}
+                <div className="pt-4 border-t border-[#EAF5ED] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <span className="text-xs font-bold text-[#0D2818] block">{t.stairsLabel}</span>
                     <span className="text-[11px] text-[#4F7A64]">
@@ -890,26 +1327,45 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
                         ? 'Повна хімчистка сходинок та підсходинок' 
                         : 'Full deep extraction steps & risers'}
                     </span>
+                    {!stairsParsed.isValid && (
+                      <p className="text-[11px] font-semibold text-red-600 mt-1">
+                        {stairsParsed.errorCode === 'negative' ? t.carpetErrNegative : t.carpetErrInvalid}
+                      </p>
+                    )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => setCarpetStairsCount(prev => Math.max(0, prev - 1))}
-                      className="w-7 h-7 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer"
+                      onClick={() => setCarpetStairsInput(String(Math.max(0, carpetStairsCount - 1)))}
+                      className="w-8 h-8 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer"
+                      aria-label="Diminuer marches"
                     >
                       -
                     </button>
-                    <span className="w-8 text-center font-mono font-bold text-sm text-[#0D2818]">{carpetStairsCount}</span>
+                    <input
+                      id="carpet-stairs-input"
+                      type="text"
+                      inputMode="numeric"
+                      value={carpetStairsInput}
+                      onChange={(e) => setCarpetStairsInput(e.target.value)}
+                      className={`w-14 text-center rounded-lg py-1.5 font-mono font-bold text-sm text-[#0D2818] bg-white focus:outline-none ${
+                        !stairsParsed.isValid
+                          ? 'border-2 border-red-500'
+                          : 'border border-[#C6ECCF] focus:border-[#16A34A]'
+                      }`}
+                      aria-label="Nombre de marches"
+                    />
                     <button
                       type="button"
-                      onClick={() => setCarpetStairsCount(prev => prev + 1)}
-                      className="w-7 h-7 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer"
+                      onClick={() => setCarpetStairsInput(String(carpetStairsCount + 1))}
+                      className="w-8 h-8 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer"
+                      aria-label="Augmenter marches"
                     >
                       +
                     </button>
                     {carpetStairsCount > 0 && (
-                      <span className="text-xs font-mono font-bold text-[#15803D] bg-white px-2 py-1 rounded border border-[#BEE7CB] ml-1">
-                        {(carpetStairsCount * 6.00).toFixed(2)} $
+                      <span className="text-xs font-mono font-bold text-[#15803D] bg-white px-2.5 py-1 rounded border border-[#BEE7CB] ml-1 whitespace-nowrap">
+                        {formatCadPrice(carpetQuote.stairsCost)} $
                       </span>
                     )}
                   </div>
@@ -1024,8 +1480,24 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
                   </div>
                   <div className="flex items-center justify-between pt-1 border-t border-[#F0F7F2] text-[11px]">
                     <span className="text-[#648B75]">{t.packagePriceLabel} :</span>
-                    <span className="font-mono font-bold text-[#15803D]">{calculation.basePrice} $ CAD</span>
+                    <span className="font-mono font-bold text-[#15803D]">{formatCadPrice(calculation.basePrice)} $ CAD</span>
                   </div>
+                  {activeTab === 'carpet' && (carpetQuote.totalSqFt > 0 || carpetQuote.cleanStairs > 0) && (
+                    <div className="pt-1.5 border-t border-[#F0F7F2] space-y-1 text-[11px] text-[#3E6552]">
+                      {carpetQuote.totalSqFt > 0 && (
+                        <div className="flex items-center justify-between">
+                          <span>• {formatAreaSqFt(carpetQuote.totalSqFt)} pi² × {CARPET_PRICE_PER_SQ_FT.toFixed(2)} $ :</span>
+                          <span className="font-mono font-bold text-[#15803D]">{formatCadPrice(carpetQuote.areaCost)} $ CAD</span>
+                        </div>
+                      )}
+                      {carpetQuote.cleanStairs > 0 && (
+                        <div className="flex items-center justify-between">
+                          <span>• {carpetQuote.cleanStairs} × {STAIR_PRICE_PER_STEP.toFixed(2)} $ :</span>
+                          <span className="font-mono font-bold text-[#15803D]">{formatCadPrice(carpetQuote.stairsCost)} $ CAD</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Options sélectionnées */}
@@ -1106,7 +1578,15 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
               {/* Minimum note notice if adjusted */}
               <div className="p-2.5 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] text-[11px] text-[#15803D] flex items-start gap-2">
                 <Info className="w-4 h-4 text-[#16A34A] shrink-0 mt-0.5" />
-                <span>{t.minNotice}</span>
+                <span>
+                  {calculation.hasMinApplied
+                    ? (currentLang === 'fr'
+                        ? 'Minimum de service mobile de 80 $ CAD appliqué pour le nettoyage de tapis uniquement.'
+                        : currentLang === 'ua'
+                        ? 'Застосовано мінімальне виїзне замовлення 80 $ CAD лише для чистки килимів.'
+                        : '$80 CAD minimum mobile service charge applied for carpet-only bookings.')
+                    : t.minNotice}
+                </span>
               </div>
 
               {/* CTA */}

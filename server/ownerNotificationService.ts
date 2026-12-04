@@ -203,9 +203,14 @@ export class OwnerNotificationService {
 
     if (photoCount > 0) {
       const galleryToken = cloudStorageService.generateAccessToken(bookingId);
+      const galleryBaseUrl = (
+        process.env.PUBLIC_GALLERY_BASE_URL ||
+        process.env.PUBLIC_BACKEND_URL ||
+        'https://maxexpert360mobile-backend-928037073642.northamerica-northeast1.run.app'
+      ).replace(/\/+$/, '');
       lines.push(`Photos : ${photoCount}`);
       lines.push(`Galerie photos sécurisée :`);
-      lines.push(`https://maxexpert360.ca/photos/${bookingId}?token=${galleryToken}`);
+      lines.push(`${galleryBaseUrl}/photos/${encodeURIComponent(bookingId)}?token=${encodeURIComponent(galleryToken)}`);
     } else {
       lines.push(`Photos : aucune`);
     }
@@ -228,7 +233,8 @@ export class OwnerNotificationService {
           'Authorization': `Basic ${basicAuth}`,
           'Content-Type': 'application/x-www-form-urlencoded'
         },
-        body: bodyParams.toString()
+        body: bodyParams.toString(),
+        signal: AbortSignal.timeout(10000)
       });
 
       const data: any = await response.json().catch(() => ({}));
@@ -248,6 +254,65 @@ export class OwnerNotificationService {
       return { sent: true, sid: data.sid };
     } catch (err: any) {
       console.error('[OwnerNotification] Unexpected error dispatching SMS:', err.message);
+      return { sent: false, reason: err.message };
+    }
+  }
+
+  /**
+   * Sends owner SMS notification for contact / quick callback lead requests when Twilio is configured
+   */
+  public async notifyOwnerOfContactRequest(params: {
+    name?: string;
+    phone: string;
+    email?: string;
+    serviceType?: string;
+    address?: string;
+    message?: string;
+    source?: 'contact_form' | 'quick_callback';
+  }): Promise<{ sent: boolean; reason?: string }> {
+    const accountSid = process.env.TWILIO_ACCOUNT_SID?.trim();
+    const authToken = process.env.TWILIO_AUTH_TOKEN?.trim();
+    if (!accountSid || !authToken) {
+      return { sent: false, reason: 'Twilio not configured' };
+    }
+
+    const fromNumber = process.env.TWILIO_PHONE_NUMBER?.trim() || this.twilioSenderNumber;
+    const toOwnerNumber = process.env.OWNER_PHONE_NUMBER?.trim() || process.env.OWNER_NOTIFICATION_PHONE?.trim() || this.defaultOwnerNumber;
+
+    const lines: string[] = [
+      params.source === 'quick_callback' ? 'DEMANDE DE RAPPEL EXPRESS MAXEXPERT360' : 'NOUVELLE DEMANDE DE SOUMISSION MAXEXPERT360',
+      `Client : ${params.name || 'Non spécifié'}`,
+      `Téléphone : ${params.phone}`
+    ];
+    if (params.email) lines.push(`Courriel : ${params.email}`);
+    if (params.serviceType) lines.push(`Service : ${params.serviceType}`);
+    if (params.address) lines.push(`Adresse : ${params.address}`);
+    if (params.message) lines.push(`Message : ${params.message}`);
+
+    try {
+      const basicAuth = Buffer.from(`${accountSid}:${authToken}`).toString('base64');
+      const bodyParams = new URLSearchParams();
+      bodyParams.append('From', fromNumber);
+      bodyParams.append('To', toOwnerNumber);
+      bodyParams.append('Body', lines.join('\n'));
+
+      const endpoint = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Messages.json`;
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Basic ${basicAuth}`,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        body: bodyParams.toString(),
+        signal: AbortSignal.timeout(10000)
+      });
+
+      const data: any = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return { sent: false, reason: data.message || `HTTP ${response.status}` };
+      }
+      return { sent: true };
+    } catch (err: any) {
       return { sent: false, reason: err.message };
     }
   }

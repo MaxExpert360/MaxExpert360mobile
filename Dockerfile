@@ -7,7 +7,7 @@ WORKDIR /app
 COPY package*.json ./
 
 # Install all dependencies (including devDependencies for esbuild/vite build step)
-RUN npm ci
+RUN npm install --no-audit --no-fund
 
 # Copy source files
 COPY . .

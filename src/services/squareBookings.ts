@@ -38,18 +38,74 @@ export interface SquareServerStatus {
   error?: string;
 }
 
+function localizeNetworkError(rawErr: unknown, lang: Language = 'fr', httpStatus?: number): string {
+  const msg = rawErr instanceof Error ? rawErr.message : String(rawErr || '');
+  const isTimeout =
+    rawErr instanceof Error &&
+    (rawErr.name === 'AbortError' || rawErr.name === 'TimeoutError' || /timeout|aborted/i.test(msg));
+  const isNetworkFail = /load failed|failed to fetch|networkerror|network request failed|econn|enotfound|fetch/i.test(msg);
+
+  if (isTimeout) {
+    return lang === 'en'
+      ? 'The server took too long to respond. Please try again or call us at 873-657-5102.'
+      : lang === 'ua'
+      ? 'Сервер не відповів вчасно. Спробуйте ще раз або зателефонуйте 873-657-5102.'
+      : 'Le serveur met trop de temps à répondre. Veuillez réessayer ou appeler le 873-657-5102.';
+  }
+
+  if (httpStatus && httpStatus >= 500) {
+    return lang === 'en'
+      ? 'Our booking service is temporarily unavailable. Please try again in a few moments or call us at 873-657-5102.'
+      : lang === 'ua'
+      ? 'Сервіс бронювання тимчасово недоступний. Спробуйте ще раз за кілька хвилин або зателефонуйте 873-657-5102.'
+      : 'Le service de réservation est temporairement indisponible. Veuillez réessayer dans quelques instants ou nous appeler au 873-657-5102.';
+  }
+
+  if (isNetworkFail) {
+    return lang === 'en'
+      ? 'Connection to the booking server was interrupted. Please check your connection and try again, or call 873-657-5102.'
+      : lang === 'ua'
+      ? 'Не вдалося з’єднатися із сервером. Перевірте інтернет і спробуйте ще раз або зателефонуйте 873-657-5102.'
+      : 'La connexion au serveur de réservation a été interrompue. Vérifiez votre accès internet et réessayez, ou appelez le 873-657-5102.';
+  }
+
+  return lang === 'en'
+    ? 'An unexpected error occurred. Please try again or call 873-657-5102.'
+    : lang === 'ua'
+    ? 'Сталася непередбачена помилка. Спробуйте ще раз або зателефонуйте 873-657-5102.'
+    : 'Une erreur inattendue est survenue. Veuillez réessayer ou appeler le 873-657-5102.';
+}
+
+async function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit = {}, timeoutMs = 20000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Checks Square integration status from the backend API
  */
-export async function checkSquareServerStatus(): Promise<SquareServerStatus> {
+export async function checkSquareServerStatus(lang: Language = 'fr'): Promise<SquareServerStatus> {
   try {
-    const res = await fetch(getApiUrl('/api/square/status'));
+    const res = await fetchWithTimeout(getApiUrl('/api/square/status'), {}, 12000);
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        configured: false,
+        environment: 'unknown',
+        error: localizeNetworkError(null, lang, res.status)
+      };
+    }
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       return {
         configured: false,
         environment: 'unknown',
-        error: err.error || 'Erreur de connexion au serveur'
+        error: err.error || localizeNetworkError(null, lang, res.status)
       };
     }
     return await res.json();
@@ -57,7 +113,7 @@ export async function checkSquareServerStatus(): Promise<SquareServerStatus> {
     return {
       configured: false,
       environment: 'unknown',
-      error: err.message || 'Impossible de joindre le serveur API'
+      error: localizeNetworkError(err, lang)
     };
   }
 }
@@ -120,33 +176,62 @@ export function extractQuebecSlotsFromSquareAvailability(
 }
 
 /**
- * Searches real-time availability on Square to prevent double bookings
+ * Searches real-time availability on Square to prevent double booking
  */
-export async function checkSquareAvailability(date: string, serviceVariationIds?: string[]) {
+export async function checkSquareAvailability(
+  date: string,
+  serviceVariationIds?: string[],
+  lang: Language = 'fr'
+) {
   try {
-    const res = await fetch(getApiUrl('/api/square/availability'), {
+    const res = await fetchWithTimeout(getApiUrl('/api/square/availability'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ date, serviceVariationIds })
-    });
-    return await res.json();
+      body: JSON.stringify({ date, serviceVariationIds, language: lang })
+    }, 15000);
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        success: false,
+        unavailableDueToServer: true,
+        error: localizeNetworkError(null, lang, res.status)
+      };
+    }
+
+    const data = await res.json();
+    if (!res.ok && !data.error) {
+      data.error = localizeNetworkError(null, lang, res.status);
+    }
+    return data;
   } catch (err: any) {
-    return { success: false, error: err.message };
+    return {
+      success: false,
+      unavailableDueToServer: true,
+      error: localizeNetworkError(err, lang)
+    };
   }
 }
 
 /**
  * Official Square Online Appointments Booking Flow URL
- * Tested manually and fully functional without requiring seller-level API writes
  */
 export const OFFICIAL_SQUARE_BOOKING_URL = 'https://app.squareup.com/appointments/book/bcdye64cpl79lq/LDRK1PM7Q1DCN/start';
 
 /**
- * Opens the official Square Online Appointments booking flow cleanly and reliably
- * across all devices (iPhone, iPad, Android, desktop) without requiring a customer Square login.
+ * Opens the official Square Online Appointments booking flow reliably across desktop,
+ * iPhone Safari, Android Chrome, and Facebook/Instagram in-app browsers where window.open popups are blocked.
  */
 export function openOfficialSquareBooking(): void {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const isInAppWebView = /FBAN|FBAV|FB_IAB|Instagram|Line\/|MicroMessenger/i.test(ua);
+  const isMobileSafari = /iPhone|iPad|iPod/i.test(ua) && !/CriOS|FxiOS/i.test(ua);
+
   try {
+    if (isInAppWebView || isMobileSafari) {
+      window.location.assign(OFFICIAL_SQUARE_BOOKING_URL);
+      return;
+    }
     const newWindow = window.open(OFFICIAL_SQUARE_BOOKING_URL, '_blank', 'noopener,noreferrer');
     if (!newWindow || newWindow.closed || typeof newWindow.closed === 'undefined') {
       window.location.assign(OFFICIAL_SQUARE_BOOKING_URL);
@@ -158,12 +243,12 @@ export function openOfficialSquareBooking(): void {
 
 /**
  * Submits the completed customer booking request to the backend Square Bookings API.
- * Uses buyer-level booking permissions with real-time Square calendar slot reservation.
  */
 export async function submitRealSquareBooking(
   cart: BookingCart,
   formData: AutoBookingFormData,
-  lang: Language = 'fr'
+  lang: Language = 'fr',
+  clientRequestId?: string
 ): Promise<SquareApiBookingResult> {
   try {
     const payload = {
@@ -177,36 +262,44 @@ export async function submitRealSquareBooking(
       postalCodeSource: formData.postalCodeSource,
       preferredDate: formData.preferredDate,
       preferredTimeSlot: formData.preferredTimeSlot,
+      vehicleMake: formData.vehicleMake,
+      vehicleModel: formData.vehicleModel,
+      vehicleYear: formData.vehicleYear,
+      vehicleCategory: formData.vehicleCategory,
       vehicleMakeModel: formData.vehicleMakeModel,
       notes: formData.notes,
       bookingPhotos: formData.bookingPhotos,
+      smsVerificationToken: formData.smsVerificationToken,
       cart,
-      language: lang
+      language: lang,
+      clientRequestId
     };
 
-    const res = await fetch(getApiUrl('/api/square/create-booking'), {
+    const res = await fetchWithTimeout(getApiUrl('/api/square/create-booking'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify(payload)
-    });
+    }, 25000);
 
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      const text = await res.text();
       return {
         success: false,
-        error: `Réponse serveur inattendue (HTTP ${res.status}): ${text.substring(0, 120)}`
+        error: localizeNetworkError(null, lang, res.status)
       };
     }
 
     const data = await res.json();
+    if (!res.ok && !data.error) {
+      data.error = localizeNetworkError(null, lang, res.status);
+    }
     return data;
   } catch (err: any) {
     return {
       success: false,
-      error: err.message || 'Impossible de joindre le serveur de réservation.'
+      error: localizeNetworkError(err, lang)
     };
   }
 }
@@ -320,7 +413,7 @@ export function createSquareBookingApiPayload(
     idempotency_key: idempotencyKey,
     booking: {
       start_at: startAt,
-      location_id: DYNASTIE_INFO.squareBooking?.locationId || 'LOC_MAXEXPERT360_DRUMMONDVILLE',
+      location_id: DYNASTIE_INFO.squareBooking?.locationId || 'LDRK1PM7Q1DCN',
       customer_note: summary,
       seller_note: `Client: ${customerData.clientName} (${customerData.clientPhone}) | Adresse: ${customerData.serviceAddress}`,
       appointment_segments: [
@@ -444,8 +537,8 @@ export function calculateCartSummary(items: CartItem[], activeCategory?: 'auto' 
   
   // Mobile minimum for carpet/moquette-only bookings. Other categories keep their existing pricing.
   const carpetOnly = activeCategory === 'carpet' || (activeItems.length > 0 && activeItems.every(it => it.category === 'carpet'));
-  const minimumAdjustment = carpetOnly && subtotal > 0 && subtotal < 80 ? 80 - subtotal : 0;
-  const totalPrice = subtotal + minimumAdjustment;
+  const minimumAdjustment = carpetOnly && subtotal > 0 && subtotal < 80 ? Math.round((80 - subtotal) * 100) / 100 : 0;
+  const totalPrice = Math.round((subtotal + minimumAdjustment) * 100) / 100;
 
   let minMinutes = 120;
   let maxMinutes = 180;
@@ -533,6 +626,7 @@ export interface VerifyCodeResponse {
   success: boolean;
   verified: boolean;
   isReturning: boolean;
+  verificationToken?: string;
   error?: string;
   customer?: {
     id: string;
@@ -564,42 +658,96 @@ export interface VerifyCodeResponse {
   welcomeMessage?: string;
 }
 
-export async function requestSmsVerification(phone: string, isResend = false): Promise<SmsVerificationResponse> {
-  const response = await fetch(getApiUrl('/api/auth/send-code'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ phone, isResend })
-  });
+export async function requestSmsVerification(
+  phone: string,
+  isResend = false,
+  lang: Language = 'fr'
+): Promise<SmsVerificationResponse> {
+  try {
+    const response = await fetchWithTimeout(getApiUrl('/api/auth/send-code'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, isResend, language: lang })
+    }, 15000);
 
-  const data = await response.json().catch(() => ({
-    success: false,
-    error: 'Impossible d’envoyer le code pour le moment. Veuillez réessayer.'
-  }));
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      throw new Error(localizeNetworkError(null, lang, response.status));
+    }
 
-  if (!response.ok || !data.success) {
-    throw new Error(data.error || 'Impossible d’envoyer le code pour le moment. Veuillez réessayer.');
+    const data = await response.json().catch(() => ({
+      success: false,
+      error: localizeNetworkError(null, lang, response.status)
+    }));
+
+    if (!response.ok || !data.success) {
+      throw new Error(
+        data.error ||
+          (lang === 'en'
+            ? 'Unable to send verification code right now. Please try again.'
+            : lang === 'ua'
+            ? 'Не вдалося надіслати код перевірки. Спробуйте ще раз.'
+            : 'Impossible d’envoyer le code pour le moment. Veuillez réessayer.')
+      );
+    }
+
+    return data;
+  } catch (err: any) {
+    if (
+      err instanceof Error &&
+      err.message &&
+      !/load failed|failed to fetch|networkerror|network request failed|timeout|aborted|econn|enotfound/i.test(err.message)
+    ) {
+      throw err;
+    }
+    throw new Error(localizeNetworkError(err, lang));
   }
-
-  return data;
 }
 
-export async function verifySmsCode(phone: string, code: string): Promise<VerifyCodeResponse> {
-  const response = await fetch(getApiUrl('/api/auth/verify-code'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ phone, code })
-  });
+export async function verifySmsCode(
+  phone: string,
+  code: string,
+  lang: Language = 'fr'
+): Promise<VerifyCodeResponse> {
+  try {
+    const response = await fetchWithTimeout(getApiUrl('/api/auth/verify-code'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, code, language: lang })
+    }, 15000);
 
-  const data = await response.json().catch(() => ({
-    success: false,
-    error: 'Impossible d’envoyer le code pour le moment. Veuillez réessayer.'
-  }));
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      throw new Error(localizeNetworkError(null, lang, response.status));
+    }
 
-  if (!response.ok || !data.success) {
-    throw new Error(data.error || 'Le code de vérification est incorrect.');
+    const data = await response.json().catch(() => ({
+      success: false,
+      error: localizeNetworkError(null, lang, response.status)
+    }));
+
+    if (!response.ok || !data.success) {
+      throw new Error(
+        data.error ||
+          (lang === 'en'
+            ? 'The verification code is incorrect.'
+            : lang === 'ua'
+            ? 'Невірний код перевірки.'
+            : 'Le code de vérification est incorrect.')
+      );
+    }
+
+    return data;
+  } catch (err: any) {
+    if (
+      err instanceof Error &&
+      err.message &&
+      !/load failed|failed to fetch|networkerror|network request failed|timeout|aborted|econn|enotfound/i.test(err.message)
+    ) {
+      throw err;
+    }
+    throw new Error(localizeNetworkError(err, lang));
   }
-
-  return data;
 }
 
 export interface CustomerLookupResult {
@@ -618,8 +766,12 @@ export async function lookupCustomerPhone(phone: string): Promise<CustomerLookup
   }
 
   try {
-    const response = await fetch(getApiUrl(`/api/customers/lookup?phone=${encodeURIComponent(phone.trim())}`));
+    const response = await fetchWithTimeout(getApiUrl(`/api/customers/lookup?phone=${encodeURIComponent(phone.trim())}`), {}, 8000);
     if (!response.ok) {
+      return { success: false, exists: false, isReturning: false, welcomeMessage: null };
+    }
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
       return { success: false, exists: false, isReturning: false, welcomeMessage: null };
     }
     const data = await response.json();
@@ -715,7 +867,7 @@ export async function fetchAddressSuggestions(input: string): Promise<AddressSug
 
   // 2. Server-side proxy fallback
   try {
-    const response = await fetch(getApiUrl(`/api/maps/autocomplete?input=${encodeURIComponent(input.trim())}`));
+    const response = await fetchWithTimeout(getApiUrl(`/api/maps/autocomplete?input=${encodeURIComponent(input.trim())}`), {}, 8000);
     if (!response.ok) return [];
 
     const data = await response.json().catch(() => ({ suggestions: [] }));
@@ -742,7 +894,7 @@ export async function fetchPlaceDetails(placeId: string, addressFallback?: strin
     if (placeId) params.set('placeId', placeId);
     if (addressFallback) params.set('address', addressFallback);
 
-    const response = await fetch(getApiUrl(`/api/maps/place-details?${params.toString()}`));
+    const response = await fetchWithTimeout(getApiUrl(`/api/maps/place-details?${params.toString()}`), {}, 8000);
     if (!response.ok) return null;
 
     const data = await response.json().catch(() => ({ success: false }));

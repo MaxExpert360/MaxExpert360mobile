@@ -219,6 +219,10 @@ export interface AutoCalculatorState {
   packageId: string;
   feetLength?: number;
   carpetSqFt?: number;
+  carpetStairsCount?: number;
+  carpetInputMode?: 'manual' | 'dimensions';
+  carpetUnit?: 'in' | 'ft' | 'cm' | 'm';
+  carpetDetailsSummary?: string;
   selectedExtras: string[];
   extraQuantities?: Record<string, number>;
   serviceLocation: 'mobile' | 'workshop';
@@ -295,5 +299,6 @@ export interface AutoBookingFormData {
   totalPrice?: number;
   selectedRewardId?: string;
   rewardDiscount?: number;
+  smsVerificationToken?: string;
 }
 

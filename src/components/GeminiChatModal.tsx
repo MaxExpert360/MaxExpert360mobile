@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { Language } from '../types';
 import { WINTER_MODE } from '../config/winterMode';
+import { getApiUrl } from '../config/api';
 
 export interface ChatMessage {
   id: string;
@@ -262,6 +263,8 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
     setMessages(updatedHistory);
     setIsLoading(true);
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
     try {
       // Prepare payload for multi-turn server endpoint
       const payloadMessages = updatedHistory.map((m) => ({
@@ -269,7 +272,7 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
         text: m.text
       }));
 
-      const res = await fetch('/api/chat', {
+      const res = await fetch(getApiUrl('/api/chat'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
@@ -279,8 +282,20 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
           role: selectedRole,
           model: selectedModel,
           language: currentLang
-        })
+        }),
+        signal: controller.signal
       });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          currentLang === 'fr'
+            ? 'Le service de discussion est temporairement indisponible.'
+            : currentLang === 'en'
+            ? 'The chat service is temporarily unavailable.'
+            : 'Сервіс чату тимчасово недоступний.'
+        );
+      }
 
       const data = await res.json();
 
@@ -299,8 +314,14 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
       setMessages((prev) => [...prev, botMessage]);
     } catch (err: any) {
       console.error('Chat error:', err);
-      setErrorMessage(err.message || 'Не вдалося отримати відповідь від сервера.');
+      const isAbort = err?.name === 'AbortError';
+      setErrorMessage(
+        isAbort
+          ? (currentLang === 'fr' ? 'Délai dépassé. Veuillez réessayer.' : currentLang === 'en' ? 'Request timed out. Please try again.' : 'Перевищено час очікування. Спробуйте ще раз.')
+          : (err.message || 'Не вдалося отримати відповідь від сервера.')
+      );
     } finally {
+      clearTimeout(timer);
       setIsLoading(false);
     }
   };
@@ -315,14 +336,33 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
   const handleClearChat = () => {
     if (window.confirm(currentLang === 'ua' ? 'Очистити історію листування?' : 'Effacer l’historique de conversation ?')) {
       setMessages([]);
-      localStorage.removeItem('max_gemini_chat_history');
+      try {
+        localStorage.removeItem('max_gemini_chat_history');
+      } catch {
+        // ignore restricted storage
+      }
     }
   };
 
-  const handleCopyText = (text: string, id: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
+  const handleCopyText = async (text: string, id: string) => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.left = '-999999px';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 2000);
+    } catch {
+      // ignore clipboard denial in restricted webviews
+    }
   };
 
   const handleExportChat = () => {

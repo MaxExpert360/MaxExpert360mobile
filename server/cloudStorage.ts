@@ -21,6 +21,7 @@ class CloudStorageService {
   private gcsAvailable = false;
   private localUploadsDir: string;
   private localDataDir: string;
+  private ephemeralSecret: string;
 
   constructor() {
     this.bucketName = (
@@ -29,10 +30,11 @@ class CloudStorageService {
       'maxexpert360-booking-photos'
     ).trim();
 
-    this.localUploadsDir = path.join(process.cwd(), 'uploads');
+    this.localUploadsDir = path.join(process.cwd(), 'private_uploads');
     this.localDataDir = path.join(process.cwd(), 'data');
+    this.ephemeralSecret = crypto.randomBytes(32).toString('hex');
 
-    // Ensure fallback local folders exist
+    // Ensure fallback local folders exist (outside any static web root)
     try {
       if (!fs.existsSync(this.localUploadsDir)) {
         fs.mkdirSync(this.localUploadsDir, { recursive: true });
@@ -102,32 +104,94 @@ class CloudStorageService {
     return this.bucketName;
   }
 
-  /**
-   * Generates a tamper-proof HMAC-SHA256 gallery access token tied to the Square booking ID.
-   */
-  public generateAccessToken(bookingId: string): string {
-    const secret =
-      process.env.GALLERY_SECRET_KEY ||
-      process.env.TWILIO_AUTH_TOKEN ||
-      process.env.ADMIN_SECRET_KEY ||
-      'maxexpert360-secure-gcs-gallery-token-2025';
-    return crypto.createHmac('sha256', secret).update(bookingId.trim()).digest('hex');
+  private getSigningSecret(): string {
+    return (
+      process.env.GALLERY_SECRET_KEY?.trim() ||
+      process.env.TWILIO_AUTH_TOKEN?.trim() ||
+      process.env.ADMIN_SECRET_KEY?.trim() ||
+      process.env.ADMIN_KEY?.trim() ||
+      this.ephemeralSecret
+    );
+  }
+
+  public sanitizeIdentifier(raw: string, fallback = 'unassigned'): string {
+    const cleaned = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_').replace(/^_+|_+$/g, '');
+    return cleaned.length > 0 ? cleaned.slice(0, 128) : fallback;
+  }
+
+  public sanitizePhotoKey(raw: string): string {
+    const base = path.basename(String(raw || ''));
+    return base.replace(/[^a-zA-Z0-9._-]/g, '_');
   }
 
   /**
-   * Validates that the provided token matches the required HMAC signature for the booking ID.
+   * Generates a tamper-proof expiring HMAC-SHA256 gallery access token tied to the Square booking ID.
+   * Format: v2.<expiresAtUnixSeconds>.<hmacHex>
+   */
+  public generateAccessToken(bookingId: string, ttlSeconds = 14 * 24 * 3600): string {
+    const safeId = this.sanitizeIdentifier(bookingId);
+    const expiresAt = Math.floor(Date.now() / 1000) + Math.max(300, ttlSeconds);
+    const payload = `${safeId}.${expiresAt}`;
+    const sig = crypto.createHmac('sha256', this.getSigningSecret()).update(payload).digest('hex');
+    return `v2.${expiresAt}.${sig}`;
+  }
+
+  /**
+   * Generates a legacy permanent HMAC token (verified only when non-v2 legacy token is supplied)
+   */
+  private generateLegacyAccessToken(bookingId: string): string {
+    const safeId = this.sanitizeIdentifier(bookingId);
+    return crypto.createHmac('sha256', this.getSigningSecret()).update(safeId).digest('hex');
+  }
+
+  /**
+   * Validates that the provided token matches the required HMAC signature (and expiration) for the booking ID.
    */
   public verifyAccessToken(bookingId: string, token: string | undefined | null): boolean {
     if (!token || typeof token !== 'string') return false;
+    const trimmed = token.trim();
+    if (!trimmed) return false;
 
-    // Allow owner admin key bypass
-    const adminKey = process.env.ADMIN_SECRET_KEY || process.env.ADMIN_KEY;
-    if (adminKey && token.trim() === adminKey.trim()) return true;
+    // Allow configured owner admin key bypass (never allow hardcoded fallback)
+    const adminKey = process.env.ADMIN_SECRET_KEY?.trim() || process.env.ADMIN_KEY?.trim();
+    if (adminKey && trimmed.length === adminKey.length) {
+      try {
+        if (crypto.timingSafeEqual(Buffer.from(trimmed), Buffer.from(adminKey))) {
+          return true;
+        }
+      } catch {
+        // continue to HMAC verification
+      }
+    }
 
-    const expected = this.generateAccessToken(bookingId);
-    if (token.length !== expected.length) return false;
+    const safeId = this.sanitizeIdentifier(bookingId);
+
+    // Expiring v2 token format: v2.<exp>.<hex>
+    if (trimmed.startsWith('v2.')) {
+      const parts = trimmed.split('.');
+      if (parts.length !== 3) return false;
+      const exp = parseInt(parts[1], 10);
+      const providedSig = parts[2];
+      if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) {
+        return false;
+      }
+      const expectedSig = crypto
+        .createHmac('sha256', this.getSigningSecret())
+        .update(`${safeId}.${exp}`)
+        .digest('hex');
+      if (providedSig.length !== expectedSig.length) return false;
+      try {
+        return crypto.timingSafeEqual(Buffer.from(providedSig), Buffer.from(expectedSig));
+      } catch {
+        return false;
+      }
+    }
+
+    // Backward compatibility for existing v1 HMAC tokens issued earlier under same secret
+    const expectedLegacy = this.generateLegacyAccessToken(safeId);
+    if (trimmed.length !== expectedLegacy.length) return false;
     try {
-      return crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expected));
+      return crypto.timingSafeEqual(Buffer.from(trimmed), Buffer.from(expectedLegacy));
     } catch {
       return false;
     }
@@ -167,10 +231,11 @@ class CloudStorageService {
       ? 'webp'
       : 'jpg';
 
-    const safeBookingId = (bookingId || 'unassigned').replace(/[^a-zA-Z0-9_-]/g, '_');
-    const fileName =
+    const safeBookingId = this.sanitizeIdentifier(bookingId);
+    const rawFileName =
       customFileName ||
       `photo_${Date.now()}_${Math.random().toString(36).substring(2, 8)}.${ext}`;
+    const fileName = this.sanitizePhotoKey(rawFileName);
     const gcsObjectPath = `bookings/${safeBookingId}/${fileName}`;
 
     if (this.isAvailable() && this.bucket) {
@@ -194,28 +259,105 @@ class CloudStorageService {
         return { photoKey: fileName, storageType: 'gcs' };
       } catch (err: any) {
         console.error(
-          `[CloudStorage] GCS write error (${err.message}). Falling back to local disk storage.`
+          `[CloudStorage] GCS write error (${err.message}). Falling back to private local disk storage.`
         );
       }
     }
 
-    // Local disk fallback
+    // Private local disk fallback (never exposed via static route)
     const bookingDir = path.join(this.localUploadsDir, safeBookingId);
     if (!fs.existsSync(bookingDir)) {
       try {
-        fs.mkdirSync(bookingDir, { recursive: true });
+        fs.mkdirSync(bookingDir, { recursive: true, mode: 0o700 });
       } catch {}
     }
     const localFilePath = path.join(bookingDir, fileName);
-    fs.writeFileSync(localFilePath, buffer);
-
-    // Also mirror flat in uploads/ for legacy compatibility
-    const flatPath = path.join(this.localUploadsDir, `${safeBookingId}_${fileName}`);
-    try {
-      fs.writeFileSync(flatPath, buffer);
-    } catch {}
+    fs.writeFileSync(localFilePath, buffer, { mode: 0o600 });
 
     return { photoKey: fileName, storageType: 'local' };
+  }
+
+  /**
+   * Moves/copies previously uploaded temporary photos (from /api/upload-photos)
+   * into the permanent Square Booking ID namespace in private GCS/local storage.
+   */
+  public async associateTempPhotosWithBooking(
+    targetBookingId: string,
+    photoRefs: string[]
+  ): Promise<string[]> {
+    await this.init();
+    const safeTargetId = this.sanitizeIdentifier(targetBookingId);
+    const associatedKeys: string[] = [];
+    const targetToken = this.generateAccessToken(safeTargetId);
+
+    for (const ref of photoRefs) {
+      if (typeof ref !== 'string' || !ref.trim()) continue;
+
+      if (ref.startsWith('data:image')) {
+        try {
+          const uploaded = await this.uploadPhoto(safeTargetId, ref);
+          associatedKeys.push(`/api/photos/${encodeURIComponent(safeTargetId)}/${encodeURIComponent(uploaded.photoKey)}?token=${encodeURIComponent(targetToken)}`);
+        } catch (err: any) {
+          console.warn(`[CloudStorage] Failed to upload inline photo for #${safeTargetId}:`, err.message);
+        }
+        continue;
+      }
+
+      // Extract source bookingId and photoKey from /api/photos/:srcBookingId/:photoKey?...
+      const cleanPath = ref.split('?')[0];
+      const match = cleanPath.match(/\/api\/photos\/([^/]+)\/([^/]+)$/);
+      if (!match) continue;
+
+      const srcBookingId = this.sanitizeIdentifier(decodeURIComponent(match[1]));
+      const srcPhotoKey = this.sanitizePhotoKey(decodeURIComponent(match[2]));
+
+      if (srcBookingId === safeTargetId) {
+        associatedKeys.push(`/api/photos/${encodeURIComponent(safeTargetId)}/${encodeURIComponent(srcPhotoKey)}?token=${encodeURIComponent(targetToken)}`);
+        continue;
+      }
+
+      let copied = false;
+
+      // 1. Copy inside GCS if available
+      if (this.isAvailable() && this.bucket) {
+        try {
+          const srcFile = this.bucket.file(`bookings/${srcBookingId}/${srcPhotoKey}`);
+          const [exists] = await srcFile.exists();
+          if (exists) {
+            const destFile = this.bucket.file(`bookings/${safeTargetId}/${srcPhotoKey}`);
+            await srcFile.copy(destFile);
+            await destFile.setMetadata({
+              metadata: {
+                bookingId: safeTargetId,
+                migratedFrom: srcBookingId,
+                associatedAt: new Date().toISOString(),
+                access: 'private'
+              }
+            });
+            copied = true;
+          }
+        } catch (err: any) {
+          console.warn(`[CloudStorage] GCS copy error from ${srcBookingId} to ${safeTargetId}:`, err.message);
+        }
+      }
+
+      // 2. Also copy local fallback if present
+      const srcLocal = path.join(this.localUploadsDir, srcBookingId, srcPhotoKey);
+      if (fs.existsSync(srcLocal)) {
+        try {
+          const destDir = path.join(this.localUploadsDir, safeTargetId);
+          if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true, mode: 0o700 });
+          fs.copyFileSync(srcLocal, path.join(destDir, srcPhotoKey));
+          copied = true;
+        } catch {}
+      }
+
+      if (copied) {
+        associatedKeys.push(`/api/photos/${encodeURIComponent(safeTargetId)}/${encodeURIComponent(srcPhotoKey)}?token=${encodeURIComponent(targetToken)}`);
+      }
+    }
+
+    return associatedKeys;
   }
 
   /**
@@ -314,14 +456,14 @@ class CloudStorageService {
     asDownload = false
   ): Promise<boolean> {
     await this.init();
-    const safeBookingId = (bookingId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-    const safeKey = path.basename(photoKey);
+    const safeBookingId = this.sanitizeIdentifier(bookingId);
+    const safeKey = this.sanitizePhotoKey(photoKey);
     const ext = path.extname(safeKey).toLowerCase();
     const mimeType =
       ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
 
     res.setHeader('Content-Type', mimeType);
-    res.setHeader('Cache-Control', 'private, max-age=86400, no-transform');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
     if (asDownload) {
@@ -354,24 +496,18 @@ class CloudStorageService {
       }
     }
 
-    // 2. Try streaming from local subfolder
+    // 2. Try streaming from private local subfolder
     const localBookingPath = path.join(this.localUploadsDir, safeBookingId, safeKey);
     if (fs.existsSync(localBookingPath)) {
       fs.createReadStream(localBookingPath).pipe(res);
       return true;
     }
 
-    // 3. Try streaming from flat uploads/
-    const localFlatPath = path.join(this.localUploadsDir, safeKey);
-    if (fs.existsSync(localFlatPath)) {
-      fs.createReadStream(localFlatPath).pipe(res);
-      return true;
-    }
-
-    // 4. Try legacy prefixed file
-    const localPrefixedPath = path.join(this.localUploadsDir, `${safeBookingId}_${safeKey}`);
-    if (fs.existsSync(localPrefixedPath)) {
-      fs.createReadStream(localPrefixedPath).pipe(res);
+    // 3. Legacy uploads/ fallback (read-only if files existed prior to hardening)
+    const legacyDir = path.join(process.cwd(), 'uploads');
+    const legacySubPath = path.join(legacyDir, safeBookingId, safeKey);
+    if (fs.existsSync(legacySubPath)) {
+      fs.createReadStream(legacySubPath).pipe(res);
       return true;
     }
 

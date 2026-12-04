@@ -526,35 +526,49 @@ export function resolveServiceVariation(
     }
   }
 
-  // If mapped has a known Square Variation ID, ALWAYS honor it
+  // If mapped has a known real Square Variation ID, verify it exists in liveCatalogVariations (when fetched)
   if (mapped && mapped.squareVariationId) {
     const liveMatch = liveCatalogVariations.find(v => v.id === mapped?.squareVariationId);
-    const teamId = liveMatch?.teamMemberIds?.[0] || defaultTeamMemberId;
-    return {
-      serviceVariationId: mapped.squareVariationId,
-      serviceVariationVersion: liveMatch?.version || 1,
-      teamMemberId: teamId,
-      name: liveMatch?.itemName ? `${liveMatch.itemName} (${liveMatch.name})` : (mapped.serviceName || mapped.serviceId),
-      durationMinutes: liveMatch?.durationMinutes || mapped.durationMinutes || 90,
-      priceCents: liveMatch?.priceCents || mapped.priceCents || 9900,
-      category: mapped.category
-    };
+    if (liveCatalogVariations.length === 0 || liveMatch) {
+      const teamId = liveMatch?.teamMemberIds?.[0] || defaultTeamMemberId;
+      return {
+        serviceVariationId: mapped.squareVariationId,
+        serviceVariationVersion: liveMatch?.version || 1,
+        teamMemberId: teamId,
+        name: liveMatch?.itemName ? `${liveMatch.itemName} (${liveMatch.name})` : (mapped.serviceName || mapped.serviceId),
+        durationMinutes: liveMatch?.durationMinutes || mapped.durationMinutes || 90,
+        priceCents: liveMatch?.priceCents || mapped.priceCents || 9900,
+        category: mapped.category
+      };
+    }
   }
 
-  // 2. Fuzzy match in live catalog variations respecting vehicle category
+  // 2. Fuzzy match in live catalog variations (handles auto, furniture/sofa, carpet, mattress, truck)
   if (liveCatalogVariations.length > 0) {
     const cleanId = (itemId || '').toLowerCase().replace(/_/g, ' ');
     const isSuv = cleanId.includes('suv') || cleanId.includes('vus');
     const isTruck = cleanId.includes('truck') || cleanId.includes('van') || cleanId.includes('camion');
 
+    const keywordGroups: Array<{ match: boolean; words: string[] }> = [
+      { match: cleanId.includes('sofa') || cleanId.includes('divan') || cleanId.includes('fauteuil') || cleanId.includes('causeuse') || itemCategory === 'furniture', words: ['sofa', 'divan', 'fauteuil', 'meuble', 'canap'] },
+      { match: cleanId.includes('tapis') || cleanId.includes('carpet') || cleanId.includes('escalier') || itemCategory === 'carpet', words: ['tapis', 'carpet', 'moquette', 'escalier'] },
+      { match: cleanId.includes('matelas') || cleanId.includes('mattress') || itemCategory === 'mattress', words: ['matelas', 'mattress'] },
+      { match: isTruck || itemCategory === 'truck', words: ['camion', 'truck', 'vr', 'sleeper'] }
+    ];
+
     const directMatch = liveCatalogVariations.find(v => {
       const fullName = `${v.itemName || ''} ${v.name || ''}`.toLowerCase();
       if (isSuv && !fullName.includes('suv') && !fullName.includes('vus')) return false;
-      if (isTruck && !fullName.includes('van') && !fullName.includes('camion')) return false;
-      return Boolean(
-        (cleanId && fullName.includes(cleanId)) ||
-        (mapped?.serviceName && fullName.includes(mapped.serviceName.toLowerCase()))
-      );
+      if (isTruck && !fullName.includes('van') && !fullName.includes('camion') && !fullName.includes('truck')) return false;
+      if ((cleanId && fullName.includes(cleanId)) || (mapped?.serviceName && fullName.includes(mapped.serviceName.toLowerCase()))) {
+        return true;
+      }
+      for (const group of keywordGroups) {
+        if (group.match && group.words.some(w => fullName.includes(w))) {
+          return true;
+        }
+      }
+      return false;
     });
 
     if (directMatch) {
@@ -564,18 +578,31 @@ export function resolveServiceVariation(
         serviceVariationVersion: directMatch.version || 1,
         teamMemberId: teamId,
         name: directMatch.itemName ? `${directMatch.itemName} (${directMatch.name})` : directMatch.name,
-        durationMinutes: directMatch.durationMinutes || 90,
+        durationMinutes: directMatch.durationMinutes || mapped?.durationMinutes || 90,
         priceCents: directMatch.priceCents || (mapped?.priceCents ?? 9900),
         category: itemCategory
       };
     }
+
+    // 2b. If item (e.g. residential Winter Mode service) is not in Square Catalog separately,
+    // use an actual valid live Square catalog variation ID & version so Square never throws 400 INVALID_REQUEST_ERROR.
+    const liveFallback = liveCatalogVariations.find(v => v.teamMemberIds && v.teamMemberIds.length > 0) || liveCatalogVariations[0];
+    return {
+      serviceVariationId: liveFallback.id,
+      serviceVariationVersion: liveFallback.version || 1,
+      teamMemberId: liveFallback.teamMemberIds?.[0] || defaultTeamMemberId,
+      name: mapped?.serviceName || (liveFallback.itemName ? `${liveFallback.itemName} (${liveFallback.name})` : liveFallback.name),
+      durationMinutes: mapped?.durationMinutes || liveFallback.durationMinutes || 120,
+      priceCents: mapped?.priceCents || liveFallback.priceCents || 13000,
+      category: itemCategory
+    };
   }
 
-  // 3. Fallback based on category and vehicle type (never assign sedan Express to an SUV)
+  // 3. Static real Square variation IDs fallback (NEVER send fake 'VAR_*' placeholder strings)
   const isSuvTarget = itemId.toLowerCase().includes('suv') || itemId.toLowerCase().includes('vus');
   const isTruckTarget = itemId.toLowerCase().includes('truck') || itemId.toLowerCase().includes('van');
 
-  let defaultVarId = 'UDZ4SIUF4K6QV4BPWMKIGX35'; // Complet SUV default
+  let defaultVarId = 'UDZ4SIUF4K6QV4BPWMKIGX35'; // Real Square Catalog Variation ID fallback
   let defaultDuration = 180;
   let defaultPrice = 20900;
   let defaultName = 'Intérieur + Extérieur Complet (VUS / SUV)';
@@ -592,8 +619,13 @@ export function resolveServiceVariation(
     defaultName = 'Intérieur + Extérieur Complet (Auto / Berline)';
   }
 
+  // Only accept mapped.squareVariationId (verified real Square IDs), never synthetic VAR_* strings
+  const safeMappedId = mapped?.squareVariationId && !mapped.squareVariationId.startsWith('VAR_')
+    ? mapped.squareVariationId
+    : defaultVarId;
+
   return {
-    serviceVariationId: mapped?.squareVariationId || mapped?.defaultVariationId || defaultVarId,
+    serviceVariationId: safeMappedId,
     serviceVariationVersion: 1,
     teamMemberId: defaultTeamMemberId,
     name: mapped?.serviceName || defaultName,

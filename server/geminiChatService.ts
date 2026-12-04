@@ -113,9 +113,16 @@ class GeminiChatService {
     }
 
     if (!this.ai) {
-      throw new Error(
-        'GEMINI_API_KEY is not configured on the server. Please ensure the API key is attached in Settings > Secrets.'
-      );
+      const msg =
+        options.language === 'fr'
+          ? 'L’assistant IA est temporairement indisponible.'
+          : options.language === 'en'
+          ? 'The AI assistant is temporarily unavailable.'
+          : 'AI-асистент тимчасово недоступний.';
+      const err: any = new Error(msg);
+      err.status = 503;
+      err.code = 'AI_UNAVAILABLE';
+      throw err;
     }
 
     const { messages, role = 'video_director', model, language = 'ua' } = options;

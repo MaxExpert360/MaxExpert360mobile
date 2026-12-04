@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { resolveServiceVariation, LiveSquareVariation } from './squareCatalogMapping';
 import { customerDb } from './customerDb';
 import { googleMapsService } from './mapsService';
@@ -45,6 +46,7 @@ export interface BookingRequestInput {
       en: string;
     };
   };
+  clientRequestId?: string;
   language?: 'fr' | 'ua' | 'en';
 }
 
@@ -79,11 +81,61 @@ export interface SquareValidationDiagnostic {
 }
 
 export class SquareBookingsService {
+  private inFlightBookings: Map<string, Promise<any>> = new Map();
+  private recentBookings: Map<string, { result: any; expiresAt: number }> = new Map();
+
+  private localizeError(
+    key: 'unavailable' | 'auth' | 'location' | 'slot' | 'invalidRequest' | 'subscription' | 'network',
+    lang: 'fr' | 'ua' | 'en' = 'fr'
+  ): string {
+    const table: Record<string, { fr: string; ua: string; en: string }> = {
+      unavailable: {
+        fr: 'Le service de réservation en ligne est momentanément indisponible. Vous pouvez réserver via le portail officiel Square ou nous appeler au 873-657-5102.',
+        ua: 'Онлайн-бронювання тимчасово недоступне. Ви можете оформити запис через офіційну сторінку Square або зателефонувати 873-657-5102.',
+        en: 'Online booking is temporarily unavailable. You can book via the official Square portal or call us at 873-657-5102.'
+      },
+      auth: {
+        fr: 'La connexion avec Square est momentanément interrompue. Veuillez réessayer, utiliser le portail officiel Square ou appeler au 873-657-5102.',
+        ua: 'Звʼязок із системою Square тимчасово перервано. Спробуйте ще раз, скористайтесь офіційним порталом Square або зателефонуйте 873-657-5102.',
+        en: 'Connection to Square is temporarily interrupted. Please try again, use the official Square portal, or call 873-657-5102.'
+      },
+      location: {
+        fr: 'La succursale de service Square n’a pas pu être validée. Veuillez réessayer, utiliser le portail officiel Square ou appeler au 873-657-5102.',
+        ua: 'Не вдалося підтвердити локацію сервісу Square. Спробуйте ще раз або скористайтесь офіційним порталом Square.',
+        en: 'Unable to validate the Square service location. Please try again or use the official Square portal.'
+      },
+      slot: {
+        fr: 'Ce créneau horaire n’est plus disponible. Veuillez choisir une autre heure ou une autre date.',
+        ua: 'Цей час уже зайнятий або недоступний. Будь ласка, оберіть інший час чи дату.',
+        en: 'This time slot is no longer available. Please select another time or date.'
+      },
+      invalidRequest: {
+        fr: 'Certaines informations du rendez-vous sont invalides. Veuillez vérifier vos coordonnées, la date et les services choisis.',
+        ua: 'Деякі дані бронювання некоректні. Перевірте контактні дані, дату та обрані послуги.',
+        en: 'Some booking details could not be validated. Please review your contact details, date, and selected services.'
+      },
+      subscription: {
+        fr: 'La création directe par API n’est pas active sur le forfait Square actuel. Utilisez le bouton ci-dessous pour finaliser votre rendez-vous sur la page officielle Square.',
+        ua: 'Пряме створення запису через API не активне на поточному тарифі Square. Скористайтеся кнопкою нижче для підтвердження на офіційній сторінці Square.',
+        en: 'Direct API booking requires an active Square Appointments plan. Please use the button below to confirm on the official Square page.'
+      },
+      network: {
+        fr: 'Connexion lente ou interrompue avec le serveur de réservation. Vos choix ont été conservés — veuillez réessayer ou appeler le 873-657-5102.',
+        ua: 'Повільне або перерване зʼєднання із сервером бронювання. Ваші дані збережено — спробуйте ще раз або зателефонуйте 873-657-5102.',
+        en: 'Connection to the booking server was interrupted. Your selections are preserved — please try again or call 873-657-5102.'
+      }
+    };
+    return table[key]?.[lang] || table[key].fr;
+  }
+
   private get environment(): string {
     const env = (process.env.SQUARE_ENVIRONMENT || '').trim();
-    // If SQUARE_ENVIRONMENT was accidentally populated with an Access Token (starts with EAAA / sq0atp)
-    if (env.startsWith('EAAA') || env.startsWith('sq0atp') || env.startsWith('sq0atb')) {
-      return env.startsWith('sq0atb') ? 'sandbox' : 'production';
+    const token = (process.env.SQUARE_ACCESS_TOKEN || '').trim();
+    if (env.startsWith('sq0atb') || env.startsWith('sandbox-') || token.startsWith('sq0atb-') || token.startsWith('sandbox-')) {
+      return env.toLowerCase() === 'production' ? 'production' : 'sandbox';
+    }
+    if (env.startsWith('EAAA') || env.startsWith('sq0atp')) {
+      return 'production';
     }
     return env.toLowerCase() === 'sandbox' ? 'sandbox' : 'production';
   }
@@ -95,32 +147,49 @@ export class SquareBookingsService {
     return 'https://connect.squareup.com/v2';
   }
 
+  private isValidAccessTokenFormat(token: string | undefined): token is string {
+    if (!token) return false;
+    const t = token.trim();
+    if (!t || t.startsWith('sq0idp-') || t.startsWith('sq0i')) return false;
+    return (
+      t.startsWith('EAAA') ||
+      t.startsWith('sq0atp-') ||
+      t.startsWith('sq0atb-') ||
+      t.startsWith('sandbox-sq0atb-')
+    );
+  }
+
   private get accessToken(): string | undefined {
-    // 1. Check for stored buyer-level OAuth access token from OAuth callback
-    const buyerToken = squareOAuthService.getBuyerOAuthToken()?.accessToken;
-    if (buyerToken && (buyerToken.startsWith('EAAA') || buyerToken.startsWith('sq0atp-') || buyerToken.startsWith('sq0atb-'))) {
-      return buyerToken;
-    }
-
-    // 2. Direct token from environment
+    // 1. Honor explicit SQUARE_ACCESS_TOKEN from server environment first
     const directToken = process.env.SQUARE_ACCESS_TOKEN?.trim();
-    const envVar = process.env.SQUARE_ENVIRONMENT?.trim();
-
-    // If direct token is a valid Square Access Token format (not application ID)
-    if (directToken && !directToken.startsWith('sq0idp-') && (directToken.startsWith('EAAA') || directToken.startsWith('sq0atp-') || directToken.startsWith('sq0atb-') || directToken.startsWith('sandbox-sq0atb-'))) {
+    if (this.isValidAccessTokenFormat(directToken)) {
       return directToken;
     }
 
-    // If SQUARE_ENVIRONMENT was filled with the Access Token instead
-    if (envVar && !envVar.startsWith('sq0idp-') && (envVar.startsWith('EAAA') || envVar.startsWith('sq0atp-') || envVar.startsWith('sq0atb-'))) {
+    // 2. Fallback to SQUARE_ENVIRONMENT if accidentally populated with a valid access token
+    const envVar = process.env.SQUARE_ENVIRONMENT?.trim();
+    if (this.isValidAccessTokenFormat(envVar)) {
       return envVar;
     }
 
-    return buyerToken || directToken;
+    // 3. Otherwise check stored buyer-level OAuth token ONLY if not expired
+    const buyerRecord = squareOAuthService.getBuyerOAuthToken();
+    if (buyerRecord?.accessToken && this.isValidAccessTokenFormat(buyerRecord.accessToken)) {
+      if (buyerRecord.expiresAt) {
+        const expMs = Date.parse(buyerRecord.expiresAt);
+        if (!Number.isNaN(expMs) && expMs <= Date.now()) {
+          console.warn('[Square Service] Stored buyer OAuth token has expired and was skipped.');
+          return undefined;
+        }
+      }
+      return buyerRecord.accessToken;
+    }
+
+    return undefined;
   }
 
   private get headers(): Record<string, string> {
-    const token = this.accessToken;
+    const token = this.accessToken || '';
     return {
       'Authorization': `Bearer ${token}`,
       'Content-Type': 'application/json',
@@ -187,7 +256,8 @@ export class SquareBookingsService {
           'Authorization': `Bearer ${token}`,
           'Content-Type': 'application/json',
           'Square-Version': '2024-12-18'
-        }
+        },
+        signal: AbortSignal.timeout(10000)
       });
 
       const data = await response.json();
@@ -269,21 +339,22 @@ export class SquareBookingsService {
   }
 
   /**
-   * Validates if Square API credentials are configured and functional
+   * Validates if Square API credentials and location_id are configured and functional
    */
   async getStatus() {
     const hasToken = Boolean(this.accessToken && this.accessToken.length > 5);
     const env = this.environment;
     const rawEnvLoc = process.env.SQUARE_LOCATION_ID?.trim();
-    // Use target active location LDRK1PM7Q1DCN (replacing obsolete L9N846TPWYHA6)
+    // Target active production location LDRK1PM7Q1DCN (replacing obsolete L9N846TPWYHA6)
     const configuredLocationId = (!rawEnvLoc || rawEnvLoc === 'L9N846TPWYHA6') ? 'LDRK1PM7Q1DCN' : rawEnvLoc;
 
     if (!hasToken) {
       return {
         configured: false,
         environment: env,
-        message: 'SQUARE_ACCESS_TOKEN is not set in environment or AI Studio settings.',
-        locationId: configuredLocationId || null,
+        message: 'Square connection is not configured on this server.',
+        activeLocationId: null,
+        configuredLocationId,
         locations: []
       };
     }
@@ -291,7 +362,8 @@ export class SquareBookingsService {
     try {
       const response = await fetch(`${this.baseUrl}/locations`, {
         method: 'GET',
-        headers: this.headers
+        headers: this.headers,
+        signal: AbortSignal.timeout(10000)
       });
 
       const data = await response.json();
@@ -301,7 +373,9 @@ export class SquareBookingsService {
           configured: false,
           environment: env,
           error: data.errors?.[0]?.detail || data.errors?.[0]?.code || 'Square API authentication failed',
-          message: 'Square token provided is invalid or unauthorized.',
+          message: 'Square authentication failed.',
+          activeLocationId: null,
+          configuredLocationId,
           locations: []
         };
       }
@@ -315,12 +389,18 @@ export class SquareBookingsService {
         currency: loc.currency || 'CAD'
       }));
 
-      const activeLocationId = configuredLocationId || locations[0]?.id || null;
+      const activeLocations = locations.filter((l: any) => l.status === 'ACTIVE');
+      const pool = activeLocations.length > 0 ? activeLocations : locations;
+      const exactMatch = pool.find((l: any) => l.id === configuredLocationId);
+      const preferredTargetMatch = pool.find((l: any) => l.id === 'LDRK1PM7Q1DCN');
+      const activeLocationId = exactMatch?.id || preferredTargetMatch?.id || pool[0]?.id || configuredLocationId;
 
       return {
         configured: true,
         environment: env,
         activeLocationId,
+        configuredLocationId,
+        locationMatchesSquare: Boolean(exactMatch),
         locations,
         message: 'Square Bookings API is connected and active.'
       };
@@ -330,20 +410,52 @@ export class SquareBookingsService {
         environment: env,
         error: err.message,
         message: 'Network error connecting to Square API.',
+        activeLocationId: null,
+        configuredLocationId,
         locations: []
       };
     }
   }
 
   /**
-   * Retrieves active location ID from env or Square API
+   * Retrieves and validates active location ID against Square /v2/locations (preventing BAD_REQUEST: booking.location_id is invalid)
    */
   async getEffectiveLocationId(): Promise<string> {
     const envLoc = process.env.SQUARE_LOCATION_ID?.trim();
-    if (envLoc && envLoc !== 'L9N846TPWYHA6') {
-      return envLoc;
+    const targetLoc = (!envLoc || envLoc === 'L9N846TPWYHA6') ? 'LDRK1PM7Q1DCN' : envLoc;
+
+    if (!this.accessToken) {
+      return targetLoc;
     }
-    return 'LDRK1PM7Q1DCN';
+
+    try {
+      const response = await fetch(`${this.baseUrl}/locations`, {
+        method: 'GET',
+        headers: this.headers,
+        signal: AbortSignal.timeout(10000)
+      });
+      if (response.ok) {
+        const data = await response.json();
+        const locs: Array<{ id: string; status?: string }> = data.locations || [];
+        if (locs.length > 0) {
+          const activeLocs = locs.filter(l => l.status === 'ACTIVE');
+          const pool = activeLocs.length > 0 ? activeLocs : locs;
+
+          if (pool.some(l => l.id === targetLoc)) {
+            return targetLoc;
+          }
+          console.warn(
+            `[Square Location Warning] Configured location "${targetLoc}" not found in Square active locations (${pool.map(l => l.id).join(', ')}). Falling back to valid Square location.`
+          );
+          const knownProd = pool.find(l => l.id === 'LDRK1PM7Q1DCN');
+          return knownProd?.id || pool[0].id;
+        }
+      }
+    } catch (err: any) {
+      console.warn('[Square Location] Live verification skipped due to network error:', err.message);
+    }
+
+    return targetLoc;
   }
 
   /**
@@ -354,7 +466,8 @@ export class SquareBookingsService {
 
     try {
       const res = await fetch(`${this.baseUrl}/bookings/team-member-booking-profiles`, {
-        headers: this.headers
+        headers: this.headers,
+        signal: AbortSignal.timeout(10000)
       });
       if (!res.ok) return [];
 
@@ -378,7 +491,8 @@ export class SquareBookingsService {
 
     try {
       const res = await fetch(`${this.baseUrl}/catalog/list?types=ITEM,ITEM_VARIATION`, {
-        headers: this.headers
+        headers: this.headers,
+        signal: AbortSignal.timeout(10000)
       });
       if (!res.ok) return [];
 
@@ -423,9 +537,15 @@ export class SquareBookingsService {
     date: string; // YYYY-MM-DD
     locationId: string;
     serviceVariationIds: string[];
+    lang?: 'fr' | 'ua' | 'en';
   }) {
+    const lang = params.lang || 'fr';
     if (!this.accessToken) {
-      throw new Error('SQUARE_ACCESS_TOKEN is required to check Square availability.');
+      const err: any = new Error(this.localizeError('unavailable', lang));
+      err.status = 503;
+      err.code = 'SQUARE_NOT_CONFIGURED';
+      err.isLocalized = true;
+      throw err;
     }
 
     const { date, locationId, serviceVariationIds } = params;
@@ -435,9 +555,15 @@ export class SquareBookingsService {
     const startAt = `${date}T07:00:00${offset}`;
     const endAt = `${date}T20:30:00${offset}`;
 
-    const effectiveVariationIds = (serviceVariationIds && serviceVariationIds.length > 0)
-      ? serviceVariationIds
-      : ['CQ4JQP7RN4JGAS42Y2F4BSUG'];
+    let effectiveVariationIds = (serviceVariationIds || []).filter(
+      (id) => typeof id === 'string' && id.trim().length > 0 && !id.startsWith('VAR_')
+    );
+    if (effectiveVariationIds.length === 0) {
+      const liveVars = await this.getLiveCatalogVariations();
+      if (liveVars.length > 0) {
+        effectiveVariationIds = [liveVars[0].id];
+      }
+    }
 
     const segmentFilters = effectiveVariationIds.map(varId => ({
       service_variation_id: varId
@@ -447,6 +573,7 @@ export class SquareBookingsService {
       const response = await fetch(`${this.baseUrl}/bookings/availability/search`, {
         method: 'POST',
         headers: this.headers,
+        signal: AbortSignal.timeout(12000),
         body: JSON.stringify({
           query: {
             filter: {
@@ -464,11 +591,12 @@ export class SquareBookingsService {
       const data = await response.json();
 
       if (!response.ok) {
-        // If specific variation ID isn't found in Square Catalog, fallback to general location availability
-        if (data.errors?.[0]?.code === 'NOT_FOUND' || data.errors?.[0]?.detail?.includes('variation')) {
+        // Fallback to general location availability if segment variation is not bookable or not found
+        if (response.status === 400 || response.status === 404) {
           const fallbackRes = await fetch(`${this.baseUrl}/bookings/availability/search`, {
             method: 'POST',
             headers: this.headers,
+            signal: AbortSignal.timeout(12000),
             body: JSON.stringify({
               query: {
                 filter: {
@@ -481,7 +609,7 @@ export class SquareBookingsService {
               }
             })
           });
-          const fallbackData = await fallbackRes.json();
+          const fallbackData = await fallbackRes.json().catch(() => ({}));
           if (fallbackRes.ok) {
             const rawFallback = fallbackData.availabilities || [];
             const filteredFallback = rawFallback.filter((item: any) => {
@@ -497,7 +625,17 @@ export class SquareBookingsService {
           }
         }
 
-        throw new Error(data.errors?.[0]?.detail || data.errors?.[0]?.code || 'Failed to search Square availability');
+        const firstErr = data.errors?.[0];
+        console.error('[Square Availability Error]:', firstErr?.code, firstErr?.detail);
+        const mapped = response.status === 401 || response.status === 403
+          ? this.localizeError('auth', lang)
+          : firstErr?.field?.includes('location_id')
+          ? this.localizeError('location', lang)
+          : this.localizeError('unavailable', lang);
+        const err: any = new Error(mapped);
+        err.status = response.status;
+        err.isLocalized = true;
+        throw err;
       }
 
       const rawAvailabilities = data.availabilities || [];
@@ -513,7 +651,11 @@ export class SquareBookingsService {
         date
       };
     } catch (err: any) {
-      throw new Error(`Square Availability Error: ${err.message}`);
+      if (err.status && err.isLocalized) throw err;
+      const netErr: any = new Error(this.localizeError('network', lang));
+      netErr.status = 503;
+      netErr.isLocalized = true;
+      throw netErr;
     }
   }
 
@@ -527,26 +669,29 @@ export class SquareBookingsService {
     address: string;
     postalCode?: string;
     note?: string;
+    lang?: 'fr' | 'ua' | 'en';
   }): Promise<{ customerId: string; isNew: boolean }> {
+    const lang = input.lang || 'fr';
     if (!this.accessToken) {
-      throw new Error('SQUARE_ACCESS_TOKEN is required to manage Square customers.');
+      const err: any = new Error(this.localizeError('unavailable', lang));
+      err.status = 503;
+      err.isLocalized = true;
+      throw err;
     }
 
     const { name, phone, email, address, postalCode, note } = input;
-    const cleanPhone = phone.replace(/[^0-9+]/g, '');
+    const digits = (phone || '').replace(/\D/g, '');
 
-    // Format phone to E.164 if possible
-    let formattedPhone = cleanPhone;
+    let formattedPhone = (phone || '').replace(/[^0-9+]/g, '');
     if (!formattedPhone.startsWith('+')) {
-      if (formattedPhone.length === 10) {
-        formattedPhone = `+1${formattedPhone}`;
-      } else if (formattedPhone.length === 11 && formattedPhone.startsWith('1')) {
-        formattedPhone = `+${formattedPhone}`;
+      if (digits.length === 10) {
+        formattedPhone = `+1${digits}`;
+      } else if (digits.length === 11 && digits.startsWith('1')) {
+        formattedPhone = `+${digits}`;
       }
     }
 
-    // Split name into given and family
-    const parts = name.trim().split(/\s+/);
+    const parts = (name || '').trim().split(/\s+/);
     const givenName = parts[0] || 'Client';
     const familyName = parts.slice(1).join(' ') || '';
 
@@ -555,6 +700,7 @@ export class SquareBookingsService {
       const searchRes = await fetch(`${this.baseUrl}/customers/search`, {
         method: 'POST',
         headers: this.headers,
+        signal: AbortSignal.timeout(10000),
         body: JSON.stringify({
           query: {
             filter: {
@@ -577,28 +723,47 @@ export class SquareBookingsService {
       // Continue to creation
     }
 
-    // 2. Create new customer in Square
-    const createRes = await fetch(`${this.baseUrl}/customers`, {
-      method: 'POST',
-      headers: this.headers,
-      body: JSON.stringify({
-        idempotency_key: `cust_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
-        given_name: givenName,
-        family_name: familyName,
-        phone_number: formattedPhone,
-        email_address: email && email.includes('@') ? email.trim() : undefined,
-        address: {
-          address_line_1: address,
-          locality: 'Drummondville',
-          administrative_district_level_1: 'QC',
-          postal_code: postalCode || undefined,
-          country: 'CA'
-        },
-        note: `MaxExpert360 Mobile Client - ${address} ${postalCode ? `(${postalCode})` : ''} ${note ? `\nNotes: ${note}` : ''}`
-      })
-    });
+    // Extract locality from formatted address when possible rather than hardcoding
+    const addressParts = (address || '').split(',').map(p => p.trim()).filter(Boolean);
+    const inferredLocality = addressParts.length >= 2 ? addressParts[1].replace(/\bQC\b/i, '').trim() || 'Drummondville' : 'Drummondville';
+    const validEmail = email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) ? email.trim() : undefined;
+    const customerIdempotencyKey = crypto
+      .createHash('sha256')
+      .update(`cust:${formattedPhone}:${givenName.toLowerCase()}`)
+      .digest('hex')
+      .slice(0, 36);
 
-    const createData = await createRes.json();
+    // 2. Create new customer in Square
+    let createRes: globalThis.Response;
+    try {
+      createRes = await fetch(`${this.baseUrl}/customers`, {
+        method: 'POST',
+        headers: this.headers,
+        signal: AbortSignal.timeout(10000),
+        body: JSON.stringify({
+          idempotency_key: customerIdempotencyKey,
+          given_name: givenName,
+          family_name: familyName,
+          phone_number: formattedPhone,
+          email_address: validEmail,
+          address: {
+            address_line_1: address,
+            locality: inferredLocality,
+            administrative_district_level_1: 'QC',
+            postal_code: postalCode || undefined,
+            country: 'CA'
+          },
+          note: `MaxExpert360 Mobile Client - ${address} ${postalCode ? `(${postalCode})` : ''} ${note ? `\nNotes: ${note}` : ''}`
+        })
+      });
+    } catch {
+      const err: any = new Error(this.localizeError('network', lang));
+      err.status = 503;
+      err.isLocalized = true;
+      throw err;
+    }
+
+    const createData = await createRes.json().catch(() => ({}));
 
     if (!createRes.ok) {
       const safeErrors = (createData.errors || []).map((e: any) => ({
@@ -608,7 +773,15 @@ export class SquareBookingsService {
         field: e.field
       }));
       console.error('[Square Diagnostic] Customer Creation Error:', JSON.stringify(safeErrors, null, 2));
-      throw new Error(safeErrors[0]?.detail || 'Failed to create customer profile in Square');
+      const err: any = new Error(
+        createRes.status === 401 || createRes.status === 403
+          ? this.localizeError('auth', lang)
+          : this.localizeError('invalidRequest', lang)
+      );
+      err.status = createRes.status;
+      err.isLocalized = true;
+      err.squareErrors = safeErrors;
+      throw err;
     }
 
     return { customerId: createData.customer.id, isNew: true };
@@ -794,23 +967,64 @@ export class SquareBookingsService {
   }
 
   /**
-   * Creates an official booking in Square Appointments with strict validation and safe diagnostics
+   * Creates an official booking in Square Appointments with deduplication, validation, and localized errors
    */
   async createSquareBooking(input: BookingRequestInput) {
+    const lang = input.language || 'fr';
+
     if (!this.accessToken) {
-      throw new Error(
-        'SQUARE_ACCESS_TOKEN is missing. Please configure your Square Access Token in AI Studio Settings / Environment variables.'
-      );
+      const err: any = new Error(this.localizeError('unavailable', lang));
+      err.status = 503;
+      err.code = 'SQUARE_NOT_CONFIGURED';
+      err.isLocalized = true;
+      throw err;
     }
+
+    // Deduplication key based on client request ID OR normalized phone + date + time slot + item list
+    const normDigits = String(input.clientPhone || '').replace(/\D/g, '');
+    const itemsSig = (input.cart?.items || []).map((i: any) => `${i.id}:${i.quantity}`).sort().join(',');
+    const dedupSeed = input.clientRequestId?.trim()
+      ? `req:${input.clientRequestId.trim()}`
+      : `slot:${normDigits}:${input.preferredDate}:${input.preferredTimeSlot}:${itemsSig}`;
+    const dedupHash = crypto.createHash('sha256').update(dedupSeed).digest('hex').slice(0, 36);
+
+    // Return cached confirmation if identical booking was just submitted (prevents double-click / mobile retry duplicates)
+    const cached = this.recentBookings.get(dedupHash);
+    if (cached && cached.expiresAt > Date.now()) {
+      console.log(`[SquareBooking] Duplicate request prevented (cached result returned for ${dedupHash})`);
+      return cached.result;
+    }
+
+    // Coalesce concurrent identical in-flight booking requests
+    const inFlight = this.inFlightBookings.get(dedupHash);
+    if (inFlight) {
+      console.log(`[SquareBooking] Concurrent duplicate request coalesced for ${dedupHash}`);
+      return inFlight;
+    }
+
+    const executePromise = this.executeCreateSquareBooking(input, dedupHash);
+    this.inFlightBookings.set(dedupHash, executePromise);
+    try {
+      const res = await executePromise;
+      this.recentBookings.set(dedupHash, { result: res, expiresAt: Date.now() + 5 * 60 * 1000 });
+      return res;
+    } finally {
+      this.inFlightBookings.delete(dedupHash);
+    }
+  }
+
+  private async executeCreateSquareBooking(input: BookingRequestInput, deterministicIdempotencyKey: string) {
+    const lang = input.language || 'fr';
 
     // Pre-flight Schedule Availability Validation (America/Toronto timezone)
     const effectiveTimeSlot = String(input.preferredTimeSlot || '').trim();
     const scheduleCheck = validateBookingSchedule(input.preferredDate, effectiveTimeSlot);
     if (!scheduleCheck.isValid || !scheduleCheck.startAtIso) {
-      const lang = input.language || 'fr';
-      const msg = scheduleCheck.error?.[lang] || scheduleCheck.error?.fr || 'Créneau horaire non disponible pour cette date.';
+      const msg = scheduleCheck.error?.[lang] || scheduleCheck.error?.fr || this.localizeError('slot', lang);
       const err: any = new Error(msg);
+      err.status = 400;
       err.isValidationError = true;
+      err.isLocalized = true;
       err.squareErrors = [{
         category: 'SCHEDULE_AVAILABILITY_ERROR',
         code: 'TIME_SLOT_UNAVAILABLE',
@@ -820,7 +1034,7 @@ export class SquareBookingsService {
       throw err;
     }
 
-    // 1. Resolve Location ID
+    // 1. Resolve & verify active Location ID
     const locationId = await this.getEffectiveLocationId();
 
     const finalPostalCode = input.confirmedPostalCode || input.postalCode || '';
@@ -832,7 +1046,8 @@ export class SquareBookingsService {
       email: input.clientEmail,
       address: input.serviceAddress,
       postalCode: finalPostalCode,
-      note: input.notes
+      note: input.notes,
+      lang
     });
 
     // 3. Resolve Bookable Team Members & Live Catalog Variations from Square
@@ -841,13 +1056,9 @@ export class SquareBookingsService {
       this.getLiveCatalogVariations()
     ]);
 
-    // Primary bookable team member ID (e.g. Maksym Dmytruk TMFJ6AiDibVJenrB)
-    // Primary bookable team member ID (e.g. Maksym Dmytruk TMFJ6AiDibVJenrB)
     const primaryTeamMemberId = teamMembers.find(t => t.isBookable)?.id || teamMembers[0]?.id || 'TMFJ6AiDibVJenrB';
 
     // 4. Calculate appointment segments and itemized breakdown
-    // CRITICAL: Prevent adding fake car wash segments for add-ons (pet hair, stains, odor, child seat).
-    // Instead, assign the full appointment duration in minutes to the primary service segment.
     const isExtraItem = (item: any) => {
       const id = String(item.id || item.serviceId || '').toLowerCase();
       const cat = String(item.category || '').toLowerCase();
@@ -861,15 +1072,14 @@ export class SquareBookingsService {
       );
     };
 
-    const mainItems = input.cart.items.filter(item => !isExtraItem(item));
-    const extraItems = input.cart.items.filter(item => isExtraItem(item));
-    const primaryItem = mainItems[0] || input.cart.items[0];
+    const mainItems = (input.cart?.items || []).filter(item => !isExtraItem(item));
+    const extraItems = (input.cart?.items || []).filter(item => isExtraItem(item));
+    const primaryItem = mainItems[0] || input.cart?.items?.[0];
 
-    // Compute total duration in minutes
     let totalJobMinutes = 0;
-    if (typeof (input.cart as any).durationMinutes === 'number' && (input.cart as any).durationMinutes > 0) {
+    if (typeof (input.cart as any)?.durationMinutes === 'number' && (input.cart as any).durationMinutes > 0) {
       totalJobMinutes = (input.cart as any).durationMinutes;
-    } else if ((input.cart as any).durationMinutesRange?.max) {
+    } else if ((input.cart as any)?.durationMinutesRange?.max) {
       totalJobMinutes = (input.cart as any).durationMinutesRange.max;
     } else {
       let mainMin = 180;
@@ -899,20 +1109,16 @@ export class SquareBookingsService {
     }> = [];
 
     const extraServicesDetails: string[] = [];
-    const itemNamesFormatted: string[] = [];
     let mainPackageDisplayName = '';
 
     if (primaryItem) {
       const pId = (primaryItem as any).id || (primaryItem as any).serviceId || '';
-      const pCat = input.vehicleCategory || (primaryItem as any).category || 'auto';
+      const pCat = (primaryItem as any).category || input.vehicleCategory || 'auto';
       const resolvedPrimary = resolveServiceVariation(pId, pCat, liveCatalog, primaryTeamMemberId);
 
-      const langKey = input.language || 'fr';
       mainPackageDisplayName = typeof primaryItem.name === 'object' && primaryItem.name !== null
-        ? ((primaryItem.name as any)[langKey] || (primaryItem.name as any).fr || 'Service')
+        ? ((primaryItem.name as any)[lang] || (primaryItem.name as any).fr || 'Service')
         : (primaryItem.name || (primaryItem as any).serviceName || 'Service');
-
-      itemNamesFormatted.push(`${mainPackageDisplayName} - ${primaryItem.totalPrice ?? (primaryItem as any).finalPrice ?? (primaryItem as any).basePrice ?? 0} $ CAD`);
 
       segments.push({
         duration_minutes: totalJobMinutes,
@@ -922,20 +1128,15 @@ export class SquareBookingsService {
       });
     }
 
-    // Format extra items for itemized notes and SMS
     for (const ex of extraItems) {
-      const langKey = input.language || 'fr';
       const exName = typeof ex.name === 'object' && ex.name !== null
-        ? ((ex.name as any)[langKey] || (ex.name as any).fr || 'Option supplémentaire')
+        ? ((ex.name as any)[lang] || (ex.name as any).fr || 'Option supplémentaire')
         : (ex.name || 'Option supplémentaire');
       const exPrice = ex.totalPrice ?? (ex as any).finalPrice ?? (ex as any).basePrice ?? 0;
       const exQty = ex.quantity || 1;
-      const detailStr = `${exName} (x${exQty}) : +${exPrice} $ CAD`;
-      extraServicesDetails.push(detailStr);
-      itemNamesFormatted.push(detailStr);
+      extraServicesDetails.push(`${exName} (x${exQty}) : +${exPrice} $ CAD`);
     }
 
-    // If for any reason no segments were created, build primary segment from catalog
     if (segments.length === 0) {
       const fallbackVar = liveCatalog[0];
       if (fallbackVar) {
@@ -948,46 +1149,49 @@ export class SquareBookingsService {
       }
     }
 
-    // 5. Calculate precise start time in ISO 8601 (Eastern Time Montreal/Drummondville America/Toronto)
+    // 5. Start time in Eastern Time (America/Toronto)
     const startAt = scheduleCheck.startAtIso;
 
-    // 6. Detailed notes for Square appointment
-    const calculatedTotal = input.cart.totalPrice ?? (input.cart as any).summary?.finalPrice ?? (input.cart as any).total ?? (
-      input.cart.items.reduce((sum, item) => sum + (item.totalPrice ?? (item as any).finalPrice ?? (item as any).basePrice ?? 0), 0)
+    // 6. Detailed notes
+    const calculatedTotal = input.cart?.totalPrice ?? (input.cart as any)?.summary?.finalPrice ?? (input.cart as any)?.total ?? (
+      (input.cart?.items || []).reduce((sum, item) => sum + (item.totalPrice ?? (item as any).finalPrice ?? (item as any).basePrice ?? 0), 0)
     );
 
-    const durationLabel = input.cart.estimatedDuration?.fr || input.cart.estimatedDuration?.en || '';
+    const itemizedLines = (input.cart?.items || []).map((it: any) => {
+      const nm = typeof it.name === 'object' && it.name !== null ? (it.name[lang] || it.name.fr || it.id) : (it.name || it.id);
+      return `• ${nm} (x${it.quantity || 1}) : ${it.totalPrice ?? 0} $ CAD`;
+    });
+
+    const durationLabel = input.cart?.estimatedDuration?.fr || input.cart?.estimatedDuration?.en || '';
     const vehicleDesc = [
       input.vehicleCategory ? `Type : ${input.vehicleCategory}` : '',
       input.vehicleMake ? `Marque : ${input.vehicleMake}` : '',
       input.vehicleModel ? `Modèle : ${input.vehicleModel}` : '',
       input.vehicleYear ? `Année : ${input.vehicleYear}` : '',
-      !input.vehicleMake && !input.vehicleModel && input.vehicleMakeModel ? `Véhicule/Meuble : ${input.vehicleMakeModel}` : ''
+      !input.vehicleMake && !input.vehicleModel && input.vehicleMakeModel ? `Objet : ${input.vehicleMakeModel}` : ''
     ].filter(Boolean).join(' | ');
 
     const customerNote = [
       `=== MAXEXPERT360 SERVICE MOBILE ===`,
-      `Forfait principal : ${mainPackageDisplayName || 'Nettoyage professionnel'}`,
-      ...(extraServicesDetails.length > 0 ? [`Options supplémentaires :`, ...extraServicesDetails.map(d => `• ${d}`)] : []),
+      ...itemizedLines,
       `Prix total : ${calculatedTotal} $ CAD`,
       durationLabel ? `Durée estimée : ${durationLabel}` : '',
-      vehicleDesc ? `Véhicule : ${vehicleDesc}` : '',
+      vehicleDesc ? `Détails : ${vehicleDesc}` : '',
       input.notes ? `Instructions : ${input.notes}` : ''
     ].filter(Boolean).join('\n');
 
     const sellerNote = [
-      `Adresse intervention : ${input.serviceAddress}`,
+      `Adresse intervention : ${input.serviceAddress} ${finalPostalCode ? `(${finalPostalCode})` : ''}`,
       `Client : ${input.clientName} (${input.clientPhone})`,
-      vehicleDesc ? `Véhicule : ${vehicleDesc}` : '',
+      vehicleDesc ? `Détails : ${vehicleDesc}` : '',
       `Créneau souhaité : ${input.preferredTimeSlot}`,
       durationLabel ? `Durée totale estimée : ${durationLabel}` : '',
-      `Total Devis : ${calculatedTotal} $ CAD (Déplacement inclus Drummondville)`
+      `Total Devis : ${calculatedTotal} $ CAD`
     ].filter(Boolean).join('\n');
 
-    // 7. Prepare Complete Booking Payload
-    const idempotencyKey = `booking_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    // 7. Deterministic idempotency_key prevents duplicate bookings on retry
     const bookingPayload = {
-      idempotency_key: idempotencyKey,
+      idempotency_key: deterministicIdempotencyKey,
       booking: {
         location_id: locationId,
         customer_id: customer.customerId,
@@ -998,49 +1202,49 @@ export class SquareBookingsService {
       }
     };
 
-    // 8. CRITICAL: Validate the booking payload before sending it to Square
+    // 8. Pre-flight Validation
     const validation = this.validateBookingPayloadBeforeSquare(bookingPayload);
-
     if (!validation.isValid) {
-      // REQUIREMENT 6: If a required Square field is missing, do not send the request.
-      // REQUIREMENT 7: Show a clear developer diagnostic explaining which field must be fixed.
       console.error('[Square Pre-Flight Validation FAILED]:', JSON.stringify({
         errors: validation.errors,
         diagnostic: validation.diagnostic
       }, null, 2));
 
-      const firstErr = validation.errors[0];
-      const errorObj: any = new Error(`Validation Square échouée : ${firstErr.detail}`);
+      const errorObj: any = new Error(this.localizeError('invalidRequest', lang));
+      errorObj.status = 400;
       errorObj.squareErrors = validation.errors;
-      errorObj.diagnostic = validation.diagnostic;
       errorObj.isValidationError = true;
+      errorObj.isLocalized = true;
       throw errorObj;
     }
 
     // 9. Send validated request to Square API (POST /v2/bookings)
-    console.log('[Square API] Sending Validated CreateBooking Payload:', JSON.stringify({
-      location_id: locationId,
-      customer_id: customer.customerId,
-      start_at: startAt,
-      segments_count: segments.length
-    }));
-
-    const bookingRes = await fetch(`${this.baseUrl}/bookings`, {
-      method: 'POST',
-      headers: this.headers,
-      body: JSON.stringify(bookingPayload)
-    });
-
-    const bookingData = await bookingRes.json();
+    let bookingRes: globalThis.Response;
+    let bookingData: any;
+    try {
+      bookingRes = await fetch(`${this.baseUrl}/bookings`, {
+        method: 'POST',
+        headers: this.headers,
+        signal: AbortSignal.timeout(15000),
+        body: JSON.stringify(bookingPayload)
+      });
+      bookingData = await bookingRes.json().catch(() => ({}));
+    } catch (netErr: any) {
+      console.error('[Square API Network Error]:', netErr.message);
+      const err: any = new Error(this.localizeError('network', lang));
+      err.status = 503;
+      err.isLocalized = true;
+      throw err;
+    }
 
     if (!bookingRes.ok) {
       console.error('[Square API CreateBooking Error]:', JSON.stringify(bookingData, null, 2));
       const firstErr = bookingData.errors?.[0];
-      const errorDetail = firstErr?.detail || firstErr?.code || `HTTP ${bookingRes.status}`;
+      const errorDetail = String(firstErr?.detail || firstErr?.code || `HTTP ${bookingRes.status}`);
 
       // Save customer booking intent in local database so the request is never lost
       try {
-        const itemNames = input.cart.items.map(it => (typeof it.name === 'object' ? (it.name.fr || it.name.en) : it.name));
+        const itemNames = (input.cart?.items || []).map(it => (typeof it.name === 'object' ? (it.name.fr || it.name.en) : it.name));
         customerDb.recordBooking(input.clientPhone, {
           bookingId: `pending_${Date.now()}`,
           date: input.preferredDate,
@@ -1052,25 +1256,23 @@ export class SquareBookingsService {
       } catch (dbErr) {
         console.warn('[CustomerDb] Could not record pending request:', dbErr);
       }
-      
-      let friendlyMessage = `Square API: ${errorDetail}`;
-      if (bookingRes.status === 403 && errorDetail.includes('subscription')) {
-        friendlyMessage = `Square API (HTTP 403) : Le forfait Square Appointments actuel est sur l'offre gratuite qui bloque la création programmatique via API. Activez Square Appointments Plus (essai gratuit 30 jours disponible sur votre tableau de bord Square) ou utilisez la page officielle Square ci-dessous.`;
+
+      let friendlyMessage = this.localizeError('invalidRequest', lang);
+      if (bookingRes.status === 401) {
+        friendlyMessage = this.localizeError('auth', lang);
+      } else if (bookingRes.status === 403 || errorDetail.toLowerCase().includes('subscription')) {
+        friendlyMessage = this.localizeError('subscription', lang);
+      } else if (firstErr?.field?.includes('location_id') || errorDetail.toLowerCase().includes('location_id')) {
+        friendlyMessage = this.localizeError('location', lang);
+      } else if (firstErr?.field?.includes('start_at') || errorDetail.toLowerCase().includes('unavailable') || errorDetail.toLowerCase().includes('conflict')) {
+        friendlyMessage = this.localizeError('slot', lang);
       }
 
       const errorObj: any = new Error(friendlyMessage);
-      errorObj.status = bookingRes.status;
-      errorObj.squareErrors = bookingData.errors;
-      errorObj.diagnostic = {
-        origin: 'Square API (connect.squareup.com/v2/bookings)',
-        httpStatus: bookingRes.status,
-        squareErrorCode: firstErr?.code,
-        squareErrorDetail: firstErr?.detail,
-        locationId,
-        customerId: customer.customerId,
-        startAt,
-        cause: 'Merchant subscription does not support write operations (Square Appointments Free tier requires Appointments Plus for API booking creation).'
-      };
+      errorObj.status = bookingRes.status >= 400 && bookingRes.status < 600 ? bookingRes.status : 400;
+      errorObj.code = firstErr?.code || 'SQUARE_BOOKING_ERROR';
+      errorObj.isLocalized = true;
+      errorObj.canFallbackToSquarePortal = true;
       throw errorObj;
     }
 
@@ -1079,7 +1281,7 @@ export class SquareBookingsService {
 
     // Record booking in local customer database
     try {
-      const itemNames = input.cart.items.map(it => it.name.fr || it.name.en);
+      const itemNames = (input.cart?.items || []).map(it => typeof it.name === 'object' ? (it.name.fr || it.name.en) : it.name);
       customerDb.recordBooking(input.clientPhone, {
         bookingId: createdBooking.id,
         date: input.preferredDate,
@@ -1094,7 +1296,7 @@ export class SquareBookingsService {
 
     // Trigger owner SMS notification strictly AFTER Square confirms the booking
     try {
-      const servicesSummary = input.cart.items
+      const servicesSummary = (input.cart?.items || [])
         .map(it => (typeof it.name === 'object' ? (it.name.fr || it.name.en) : it.name))
         .join(', ');
 
@@ -1119,7 +1321,6 @@ export class SquareBookingsService {
         photoCount: Array.isArray(input.bookingPhotos) ? input.bookingPhotos.length : 0
       });
     } catch (notifErr: any) {
-      // Notification failure must NOT disrupt or cancel the confirmed Square booking
       console.warn('[OwnerNotification] Failed to send owner alert:', notifErr.message);
     }
 
@@ -1134,7 +1335,11 @@ export class SquareBookingsService {
       createdAt: createdBooking.created_at,
       totalPrice: calculatedTotal,
       booking: createdBooking,
-      message: 'Rendez-vous créé avec succès sur Square Appointments !'
+      message: lang === 'ua'
+        ? 'Запис успішно створено в Square Appointments!'
+        : lang === 'en'
+        ? 'Booking successfully created in Square Appointments!'
+        : 'Rendez-vous créé avec succès sur Square Appointments !'
     };
   }
 }

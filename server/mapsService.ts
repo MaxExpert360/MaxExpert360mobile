@@ -137,7 +137,8 @@ export class GoogleMapsService {
                 radius: 50000.0
               }
             }
-          })
+          }),
+          signal: AbortSignal.timeout(8000)
         });
 
         if (response.ok) {
@@ -238,7 +239,8 @@ export class GoogleMapsService {
             'Content-Type': 'application/json',
             'X-Goog-Api-Key': apiKey,
             'Referer': 'https://maxexpert360.ca/'
-          }
+          },
+          signal: AbortSignal.timeout(8000)
         });
 
         if (response.ok) {
@@ -315,7 +317,8 @@ export class GoogleMapsService {
           body: JSON.stringify({
             textQuery: addressFallback.trim(),
             languageCode: 'fr'
-          })
+          }),
+          signal: AbortSignal.timeout(8000)
         });
 
         if (searchRes.ok) {

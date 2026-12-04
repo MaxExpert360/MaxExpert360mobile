@@ -5,10 +5,13 @@ import {
   CheckCircle2, 
   Sparkles, 
   Clock,
-  Car
+  Car,
+  AlertCircle,
+  Loader2
 } from 'lucide-react';
 import { DYNASTIE_INFO } from '../data/dynastieData';
 import { Language } from '../types';
+import { getApiUrl } from '../config/api';
 
 interface QuickCallbackModalProps {
   isOpen: boolean;
@@ -24,6 +27,8 @@ export const QuickCallbackModal: React.FC<QuickCallbackModalProps> = ({
   const [phone, setPhone] = useState('');
   const [name, setName] = useState('');
   const [submitted, setSubmitted] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
@@ -60,10 +65,47 @@ export const QuickCallbackModal: React.FC<QuickCallbackModalProps> = ({
     }
   }[currentLang];
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!phone) return;
-    setSubmitted(true);
+    if (!phone.trim() || isSubmitting) return;
+    setSubmitError(null);
+    setIsSubmitting(true);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch(getApiUrl('/api/contact-request'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: name.trim(),
+          phone: phone.trim(),
+          source: 'quick_callback',
+          language: currentLang
+        }),
+        signal: controller.signal
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('non-json');
+      }
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'failed');
+      }
+      setSubmitted(true);
+    } catch (err: any) {
+      const fallbackErr =
+        currentLang === 'en'
+          ? 'Unable to send request right now. Please call Max directly at 873-657-5102.'
+          : currentLang === 'ua'
+          ? 'Не вдалося надіслати запит. Зателефонуйте Максу напряму: 873-657-5102.'
+          : 'Impossible d’envoyer la demande pour le moment. Appelez Max au 873-657-5102.';
+      setSubmitError(err?.message && !/non-json|failed|abort/i.test(err.message) ? err.message : fallbackErr);
+    } finally {
+      clearTimeout(timer);
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -141,10 +183,19 @@ export const QuickCallbackModal: React.FC<QuickCallbackModalProps> = ({
               </div>
             </div>
 
+            {submitError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+                <span>{submitError}</span>
+              </div>
+            )}
+
             <button
               type="submit"
-              className="w-full py-3.5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] active:scale-95 text-white font-black text-xs uppercase tracking-widest transition-all flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-[#16A34A]/25 border border-[#16A34A]"
+              disabled={isSubmitting}
+              className="w-full py-3.5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 active:scale-95 text-white font-black text-xs uppercase tracking-widest transition-all flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-[#16A34A]/25 border border-[#16A34A]"
             >
+              {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
               <span>{t.submitBtn}</span>
             </button>
 

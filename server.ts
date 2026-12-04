@@ -2,21 +2,38 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import { squareBookingsService } from './server/squareService';
 import { squareOAuthService } from './server/squareOAuthService';
 import { customerDb } from './server/customerDb';
 import { googleMapsService } from './server/mapsService';
-import { smsService } from './server/smsService';
+import { smsService, type SmsLang } from './server/smsService';
 import { reviewsDb } from './server/reviewsDb';
 import { validateBookingSchedule } from './server/bookingSchedule';
 import { geminiChatService } from './server/geminiChatService';
 import { cloudStorageService } from './server/cloudStorage';
+import { ownerNotificationService } from './server/ownerNotificationService';
 
 dotenv.config();
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function parseLang(raw: unknown): SmsLang {
+  if (raw === 'en' || raw === 'ua' || raw === 'fr') return raw;
+  return 'fr';
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   const httpServer = http.createServer(app);
   const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
@@ -28,11 +45,13 @@ async function startServer() {
   ]);
 
   app.use((req, res, next) => {
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     const origin = req.headers.origin;
 
     const isAllowed = origin && (
       ALLOWED_ORIGINS.has(origin) ||
-      origin.startsWith('http://localhost:') || 
+      origin.startsWith('http://localhost:') ||
       origin.startsWith('http://127.0.0.1:') ||
       origin.endsWith('.run.app') ||
       origin.endsWith('.ai.studio') ||
@@ -42,7 +61,7 @@ async function startServer() {
     if (isAllowed && origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-Admin-Key');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Max-Age', '86400');
     }
@@ -54,19 +73,12 @@ async function startServer() {
     next();
   });
 
-  // JSON request body parser (supports large payloads if needed)
-  app.use(express.json({ limit: '50mb' }));
+  // JSON request body parser (supports up to ~25MB for multi-photo base64 payloads)
+  app.use(express.json({ limit: '25mb' }));
 
-  // Static uploads directory for client photos
-  const uploadsDir = path.join(process.cwd(), 'uploads');
-  if (!fs.existsSync(uploadsDir)) {
-    try {
-      fs.mkdirSync(uploadsDir, { recursive: true });
-    } catch (err) {
-      console.warn('[Server] Could not create uploads directory:', err);
-    }
-  }
-  app.use('/uploads', express.static(uploadsDir));
+  // NOTE: Client photos are stored exclusively in private Google Cloud Storage (or private_uploads fallback)
+  // and served strictly through token-authenticated routes (/api/photos/:bookingId/:photoKey & /photos/:bookingId).
+  // No public /uploads static directory is ever exposed.
 
   // ================= API ROUTES =================
 
@@ -84,6 +96,35 @@ async function startServer() {
     });
   });
 
+  // 1b. Optional Integrations Status (booleans only, never exposes credentials)
+  app.get('/api/integrations/status', async (req, res) => {
+    try {
+      const squareStatus = await squareBookingsService.getStatus().catch(() => ({ configured: false }));
+      const twilioStatus = smsService.getTwilioConfig();
+      res.json({
+        success: true,
+        integrations: {
+          aiChat: geminiChatService.isAvailable(),
+          googleMaps: Boolean(process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() || process.env.GOOGLE_MAPS_API_KEY?.trim()),
+          cloudStorage: cloudStorageService.isAvailable(),
+          square: Boolean(squareStatus?.configured),
+          sms: Boolean(twilioStatus?.configured)
+        }
+      });
+    } catch {
+      res.json({
+        success: true,
+        integrations: {
+          aiChat: geminiChatService.isAvailable(),
+          googleMaps: Boolean(process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() || process.env.GOOGLE_MAPS_API_KEY?.trim()),
+          cloudStorage: cloudStorageService.isAvailable(),
+          square: false,
+          sms: false
+        }
+      });
+    }
+  });
+
   // ================= GEMINI CHATBOT API =================
   app.get('/api/chat/status', (req, res) => {
     res.json({
@@ -98,7 +139,22 @@ async function startServer() {
   });
 
   app.post('/api/chat', async (req, res) => {
+    const lang = parseLang(req.body?.language);
     try {
+      if (!geminiChatService.isAvailable()) {
+        const disabledMsg =
+          lang === 'fr'
+            ? 'L’assistant IA est temporairement désactivé.'
+            : lang === 'en'
+            ? 'The AI assistant is temporarily disabled.'
+            : 'AI-асистент тимчасово вимкнений.';
+        return res.status(503).json({
+          success: false,
+          disabled: true,
+          error: disabledMsg
+        });
+      }
+
       const { messages, role, model, language } = req.body;
       if (!messages || !Array.isArray(messages) || messages.length === 0) {
         return res.status(400).json({
@@ -122,8 +178,10 @@ async function startServer() {
       });
     } catch (err: any) {
       console.error('[Gemini API Route Error]:', err.message);
-      res.status(500).json({
+      const status = typeof err.status === 'number' ? err.status : 500;
+      res.status(status).json({
         success: false,
+        disabled: status === 503,
         error: err.message || 'Помилка генерації відповіді Gemini.'
       });
     }
@@ -131,22 +189,49 @@ async function startServer() {
 
   // ================= REVIEWS API =================
 
-  // Admin secret configuration
-  const ADMIN_SECRET_KEY = process.env.ADMIN_SECRET_KEY || process.env.ADMIN_KEY || 'maxexpert360-admin-key';
+  // Admin secret configuration (fail-closed: never fall back to a hardcoded default key)
+  const getConfiguredAdminKey = (): string => {
+    return (process.env.ADMIN_SECRET_KEY || process.env.ADMIN_KEY || '').trim();
+  };
+
+  const safeEqualSecret = (provided: string, expected: string): boolean => {
+    if (!provided || !expected) return false;
+    const providedDigest = crypto.createHash('sha256').update(provided).digest();
+    const expectedDigest = crypto.createHash('sha256').update(expected).digest();
+    return crypto.timingSafeEqual(providedDigest, expectedDigest);
+  };
+
+  const extractAdminToken = (req: express.Request): string => {
+    const customHeader = req.headers['x-admin-key'];
+    const authHeader = req.headers.authorization;
+    if (typeof customHeader === 'string' && customHeader.trim()) {
+      return customHeader.trim();
+    }
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      return authHeader.substring(7).trim();
+    }
+    return '';
+  };
+
+  const isAdminRequest = (req: express.Request): boolean => {
+    const expectedKey = getConfiguredAdminKey();
+    if (!expectedKey) return false;
+    const token = extractAdminToken(req);
+    return safeEqualSecret(token, expectedKey);
+  };
 
   // Secure Admin Authentication Middleware
   const verifyAdminAuth = (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const authHeader = req.headers.authorization;
-    const customHeader = req.headers['x-admin-key'];
-    let token = '';
-
-    if (typeof customHeader === 'string') {
-      token = customHeader.trim();
-    } else if (authHeader && authHeader.startsWith('Bearer ')) {
-      token = authHeader.substring(7).trim();
+    const expectedKey = getConfiguredAdminKey();
+    if (!expectedKey) {
+      return res.status(503).json({
+        success: false,
+        error: 'Clé administrateur non configurée côté serveur (ADMIN_SECRET_KEY).'
+      });
     }
 
-    if (!token || token !== ADMIN_SECRET_KEY) {
+    const token = extractAdminToken(req);
+    if (!safeEqualSecret(token, expectedKey)) {
       return res.status(401).json({
         success: false,
         error: 'Accès administrateur refusé. Clé de sécurité manquante ou invalide.'
@@ -258,8 +343,16 @@ async function startServer() {
 
   // Verify Admin Key
   app.post('/api/admin/verify', (req, res) => {
-    const { key } = req.body;
-    if (typeof key === 'string' && key.trim() === ADMIN_SECRET_KEY) {
+    const expectedKey = getConfiguredAdminKey();
+    if (!expectedKey) {
+      return res.status(503).json({
+        success: false,
+        valid: false,
+        error: 'Clé administrateur non configurée côté serveur.'
+      });
+    }
+    const { key } = req.body || {};
+    if (typeof key === 'string' && safeEqualSecret(key.trim(), expectedKey)) {
       return res.json({ success: true, valid: true });
     }
     return res.status(401).json({ success: false, valid: false, error: 'Clé administrateur invalide.' });
@@ -322,8 +415,8 @@ async function startServer() {
 
   // ================= SQUARE OAUTH & BUYER-LEVEL APPOINTMENTS =================
 
-  // 1. Generate Square OAuth Authorization URL (with CSRF protection state)
-  app.get('/api/square/oauth/authorize-url', (req, res) => {
+  // 1. Generate Square OAuth Authorization URL (admin-only with CSRF protection state)
+  app.get('/api/square/oauth/authorize-url', verifyAdminAuth, (req, res) => {
     try {
       const authInfo = squareOAuthService.getAuthorizationUrl();
       if (authInfo.error) {
@@ -361,7 +454,7 @@ async function startServer() {
 
     // Handle user denial or OAuth error returned directly by Square
     if (error) {
-      console.warn('[Square OAuth Callback] Received OAuth error from Square:', error, error_description);
+      console.warn('[Square OAuth Callback] Received OAuth error from Square:', error);
       return res.status(400).send(`
         <!DOCTYPE html>
         <html lang="fr">
@@ -381,7 +474,7 @@ async function startServer() {
           <div class="card">
             <h1>❌ Autorisation Square refusée</h1>
             <p>Square a renvoyé l'erreur suivante lors de la tentative d'autorisation :</p>
-            <div class="code-box">${error}: ${error_description || 'Aucune description fournie.'}</div>
+            <div class="code-box">${escapeHtml(error)}: ${escapeHtml(error_description || 'Aucune description fournie.')}</div>
             <p>Vérifiez que vous avez bien approuvé la demande de connexion dans votre compte Square.</p>
           </div>
         </body>
@@ -476,8 +569,8 @@ async function startServer() {
           <div class="card">
             <h1>❌ Échec de l'échange de jeton</h1>
             <p>Le serveur n'a pas pu échanger le code auprès de Square :</p>
-            <div class="code-box">${exchangeResult.error}</div>
-            <p>Vérifiez que <code>SQUARE_APPLICATION_ID</code> et <code>SQUARE_APPLICATION_SECRET</code> sont correctement définis dans les variables d'environnement Cloud Run.</p>
+            <div class="code-box">${escapeHtml(exchangeResult.error)}</div>
+            <p>Vérifiez que la configuration Square OAuth côté serveur est correctement définie dans Cloud Run.</p>
           </div>
         </body>
         </html>
@@ -602,11 +695,11 @@ async function startServer() {
           <div class="details">
             <div class="detail-row">
               <span class="label">ID Marchand Square :</span>
-              <span class="value">${exchangeResult.merchantId || 'Connecté'}</span>
+              <span class="value">${escapeHtml(exchangeResult.merchantId || 'Connecté')}</span>
             </div>
             <div class="detail-row">
               <span class="label">Type de jeton :</span>
-              <span class="value">${exchangeResult.tokenType || 'Bearer (Buyer-level)'}</span>
+              <span class="value">${escapeHtml(exchangeResult.tokenType || 'Bearer (Buyer-level)')}</span>
             </div>
             <div class="detail-row">
               <span class="label">Emplacement ciblé :</span>
@@ -619,11 +712,10 @@ async function startServer() {
           </div>
 
           <div class="alert-box">
-            <strong>Protection active :</strong> Conformément à vos instructions de sécurité, le jeton <code>SQUARE_ACCESS_TOKEN</code> actuel n'a <em>pas</em> été écrasé automatiquement. Cela vous permet d'abord d'auditer et valider les permissions avant de finaliser la transition.
+            <strong>Protection active :</strong> Conformément à vos instructions de sécurité, le jeton Square principal actuel n'a <em>pas</em> été écrasé automatiquement. Cela vous permet d'abord d'auditer et valider les permissions avant de finaliser la transition.
           </div>
 
           <div style="margin-top: 24px; display: flex; gap: 12px;">
-            <a href="/api/square/oauth/diagnostic" class="btn" style="background: #22c55e; color: #000;">Consulter le diagnostic OAuth</a>
             <a href="https://maxexpert360.ca" class="btn" style="background: #374151; color: #fff;">Retour au site</a>
           </div>
         </div>
@@ -632,9 +724,8 @@ async function startServer() {
     `);
   });
 
-  // 3. Square OAuth Buyer Token Diagnostic Endpoint
-  // Returns safe diagnostic metadata (never prints raw tokens or secrets)
-  app.get('/api/square/oauth/diagnostic', async (req, res) => {
+  // 3. Square OAuth Buyer Token Diagnostic Endpoint (admin-only)
+  app.get('/api/square/oauth/diagnostic', verifyAdminAuth, async (req, res) => {
     try {
       const inspection = await squareOAuthService.inspectStoredBuyerToken();
       const status = await squareBookingsService.getStatus();
@@ -672,8 +763,8 @@ async function startServer() {
     }
   });
 
-  // 4. Square Authentication Diagnostic & Test Endpoint
-  app.get('/api/square/auth-diagnostic', async (req, res) => {
+  // 4. Square Authentication Diagnostic & Test Endpoint (admin-only)
+  app.get('/api/square/auth-diagnostic', verifyAdminAuth, async (req, res) => {
     try {
       const diagnostic = await squareBookingsService.testAuthentication();
       res.status(diagnostic.success ? 200 : 401).json(diagnostic);
@@ -695,11 +786,12 @@ async function startServer() {
     try {
       const status = await squareBookingsService.getStatus();
       res.json(status);
-    } catch (err: any) {
+    } catch {
       res.status(500).json({
         configured: false,
-        error: err.message,
-        message: 'Failed to retrieve Square connection status'
+        environment: 'unknown',
+        error: 'Le service de réservation est momentanément indisponible. Appelez-nous au 873-657-5102.',
+        message: 'Service de réservation temporairement indisponible.'
       });
     }
   });
@@ -723,12 +815,19 @@ async function startServer() {
 
   // 4. Square availability search (checks open slots to prevent double booking)
   app.post('/api/square/availability', async (req, res) => {
+    const lang = parseLang(req.body?.language);
     try {
-      const { date, serviceVariationIds } = req.body;
-      if (!date) {
+      const { date, serviceVariationIds } = req.body || {};
+      if (!date || typeof date !== 'string') {
+        const msg =
+          lang === 'en'
+            ? 'Please choose a preferred date.'
+            : lang === 'ua'
+            ? 'Будь ласка, оберіть бажану дату.'
+            : 'Veuillez choisir une date souhaitée.';
         return res.status(400).json({
           success: false,
-          error: 'Date is required (YYYY-MM-DD)'
+          error: msg
         });
       }
 
@@ -736,7 +835,8 @@ async function startServer() {
       const availability = await squareBookingsService.checkAvailability({
         date,
         locationId,
-        serviceVariationIds: Array.isArray(serviceVariationIds) ? serviceVariationIds : []
+        serviceVariationIds: Array.isArray(serviceVariationIds) ? serviceVariationIds : [],
+        lang
       });
 
       res.json({
@@ -744,9 +844,16 @@ async function startServer() {
         ...availability
       });
     } catch (err: any) {
-      res.status(400).json({
+      const status = err?.status || 400;
+      const fallback =
+        lang === 'en'
+          ? 'Unable to verify availability right now. Please try again or call 873-657-5102.'
+          : lang === 'ua'
+          ? 'Наразі не вдалося перевірити вільний час. Спробуйте ще раз або зателефонуйте 873-657-5102.'
+          : 'Impossible de vérifier les disponibilités pour le moment. Veuillez réessayer ou appeler le 873-657-5102.';
+      res.status(status).json({
         success: false,
-        error: err.message
+        error: err?.isLocalized && err?.message ? err.message : fallback
       });
     }
   });
@@ -755,41 +862,62 @@ async function startServer() {
 
   // Request SMS verification code
   app.post('/api/auth/send-code', async (req, res) => {
+    const lang = parseLang(req.body?.language);
     try {
-      const { phone, isResend } = req.body;
+      const { phone, isResend } = req.body || {};
       if (!phone || typeof phone !== 'string' || !phone.trim()) {
+        const msg =
+          lang === 'en'
+            ? 'Please enter a valid Canadian mobile number.'
+            : lang === 'ua'
+            ? 'Будь ласка, введіть дійсний канадський номер телефону.'
+            : 'Veuillez entrer un numéro de téléphone canadien valide.';
         return res.status(400).json({
           success: false,
-          error: 'Veuillez entrer un numéro de téléphone canadien valide.'
+          error: msg
         });
       }
 
-      const result = await smsService.sendVerificationCode(phone, Boolean(isResend));
+      const result = await smsService.sendVerificationCode(phone, Boolean(isResend), lang);
       res.json(result);
     } catch (err: any) {
-      res.status(400).json({
+      const twilioConfigured = smsService.getTwilioConfig().configured;
+      const fallback =
+        lang === 'en'
+          ? 'Unable to send verification code right now. Please try again or call 873-657-5102.'
+          : lang === 'ua'
+          ? 'Не вдалося надіслати код перевірки. Спробуйте ще раз або зателефонуйте 873-657-5102.'
+          : 'Impossible d’envoyer le code pour le moment. Veuillez réessayer ou appeler le 873-657-5102.';
+      res.status(twilioConfigured ? 400 : 503).json({
         success: false,
-        error: err.message || 'Impossible d’envoyer le code pour le moment. Veuillez réessayer.'
+        error: err?.isLocalized && err?.message ? err.message : fallback
       });
     }
   });
 
   // Verify SMS OTP code and unlock customer profile if existing
   app.post('/api/auth/verify-code', async (req, res) => {
+    const lang = parseLang(req.body?.language);
     try {
-      const { phone, code } = req.body;
+      const { phone, code } = req.body || {};
       if (!phone || !code) {
+        const msg =
+          lang === 'en'
+            ? 'Phone number and verification code are required.'
+            : lang === 'ua'
+            ? 'Необхідно вказати номер телефону та код перевірки.'
+            : 'Numéro de téléphone et code de vérification requis.';
         return res.status(400).json({
           success: false,
-          error: 'Numéro de téléphone et code de vérification requis.'
+          error: msg
         });
       }
 
-      const verifyResult = await smsService.verifyCode(phone, code);
+      const verifyResult = await smsService.verifyCode(phone, code, lang);
       if (!verifyResult.success) {
         return res.status(400).json({
           success: false,
-          error: verifyResult.error || 'Code de vérification invalide.'
+          error: verifyResult.error || (lang === 'en' ? 'Invalid verification code.' : lang === 'ua' ? 'Невірний код перевірки.' : 'Code de vérification invalide.')
         });
       }
 
@@ -798,10 +926,17 @@ async function startServer() {
       const loyalty = customerDb.getLoyaltySummary(phone);
 
       if (customer) {
+        const welcomeMessage =
+          lang === 'en'
+            ? `Welcome back, ${customer.name}!`
+            : lang === 'ua'
+            ? `З поверненням, ${customer.name}!`
+            : `Bon retour, ${customer.name} !`;
         return res.json({
           success: true,
           verified: true,
           isReturning: true,
+          verificationToken: verifyResult.verificationToken,
           customer: {
             id: customer.id,
             name: customer.name,
@@ -816,7 +951,7 @@ async function startServer() {
             bookingHistory: customer.bookingHistory || []
           },
           loyalty,
-          welcomeMessage: `Bon retour, ${customer.name} !`
+          welcomeMessage
         });
       }
 
@@ -824,13 +959,20 @@ async function startServer() {
         success: true,
         verified: true,
         isReturning: false,
+        verificationToken: verifyResult.verificationToken,
         customer: null,
         loyalty
       });
-    } catch (err: any) {
+    } catch {
+      const msg =
+        lang === 'en'
+          ? 'Unable to verify the code right now. Please try again.'
+          : lang === 'ua'
+          ? 'Не вдалося перевірити код зараз. Будь ласка, спробуйте ще раз.'
+          : 'Impossible de vérifier le code pour le moment. Veuillez réessayer.';
       res.status(500).json({
         success: false,
-        error: err.message
+        error: msg
       });
     }
   });
@@ -906,14 +1048,24 @@ async function startServer() {
     }
   });
 
-  // Upsert customer profile
+  // Upsert customer profile (requires SMS verification for the phone OR admin key)
   app.post('/api/customers', (req, res) => {
     try {
-      const { phone, name, email, primaryAddress, addressDetails, postalCode, notes } = req.body;
+      const { phone, name, email, primaryAddress, addressDetails, postalCode, notes } = req.body || {};
       if (!phone || !name) {
         return res.status(400).json({
           success: false,
           error: 'Le numéro de téléphone et le nom sont requis.'
+        });
+      }
+
+      const smsVerified =
+        smsService.isPhoneVerified(phone) ||
+        smsService.verifySignedVerificationToken(phone, req.body?.smsVerificationToken);
+      if (!isAdminRequest(req) && !smsVerified) {
+        return res.status(403).json({
+          success: false,
+          error: 'Vérification SMS requise pour modifier ce profil client.'
         });
       }
 
@@ -975,10 +1127,10 @@ async function startServer() {
     }
   });
 
-  // Mark booking completed (awards 1 stamp/point to customer without double counting)
-  app.post('/api/customers/complete-booking', (req, res) => {
+  // Mark booking completed (admin-only: awards 1 loyalty stamp without double counting)
+  app.post('/api/customers/complete-booking', verifyAdminAuth, (req, res) => {
     try {
-      const { phone, bookingId } = req.body;
+      const { phone, bookingId } = req.body || {};
       if (!phone || !bookingId) {
         return res.status(400).json({
           success: false,
@@ -1001,9 +1153,9 @@ async function startServer() {
 
   // ================= GOOGLE MAPS & ADDRESS AUTOCOMPLETE API =================
 
-  // Returns safe Google Maps client configuration
+  // Returns safe public browser-restricted Google Maps client configuration (never server GOOGLE_MAPS_API_KEY)
   app.get('/api/maps/config', (req, res) => {
-    const apiKey = process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() || process.env.GOOGLE_MAPS_API_KEY?.trim() || '';
+    const apiKey = process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() || '';
     res.json({
       configured: Boolean(apiKey && apiKey.length > 5),
       apiKey
@@ -1063,40 +1215,68 @@ async function startServer() {
   });
 
   // ================= SQUARE BOOKING ENDPOINTS =================
-  // Direct Square Appointments API booking creation endpoint (using buyer-level OAuth permissions)
+  // Direct Square Appointments API booking creation endpoint
   app.post('/api/square/create-booking', async (req, res) => {
+    const lang = parseLang(req.body?.language);
     try {
+      const twilioConfigured = smsService.getTwilioConfig().configured;
+      if (twilioConfigured) {
+        const clientPhone = typeof req.body?.clientPhone === 'string' ? req.body.clientPhone : '';
+        const smsToken = typeof req.body?.smsVerificationToken === 'string' ? req.body.smsVerificationToken : '';
+        const isVerified =
+          smsService.isPhoneVerified(clientPhone) ||
+          smsService.verifySignedVerificationToken(clientPhone, smsToken);
+
+        if (!isVerified) {
+          const msg =
+            lang === 'en'
+              ? 'Please verify your mobile number via SMS before finalizing your booking, or call us at 873-657-5102.'
+              : lang === 'ua'
+              ? 'Будь ласка, спочатку підтвердьте ваш номер телефону через SMS перед завершенням бронювання або зателефонуйте 873-657-5102.'
+              : 'Veuillez d’abord confirmer votre numéro de téléphone par SMS avant de finaliser votre réservation, ou appelez-nous au 873-657-5102.';
+          return res.status(403).json({
+            success: false,
+            error: msg,
+            requiresSmsVerification: true
+          });
+        }
+      }
+
       const result = await squareBookingsService.createSquareBooking(req.body);
 
-      // Persist client booking photos & metadata to persistent Google Cloud Storage
+      // Persist client booking photos (migrating any temp_ uploads + uploading new data URLs)
+      // and complete booking metadata to private Google Cloud Storage
       if (result.bookingId) {
-        if (Array.isArray(req.body?.bookingPhotos) && req.body.bookingPhotos.length > 0) {
-          for (let i = 0; i < req.body.bookingPhotos.length; i++) {
-            const photoItem = req.body.bookingPhotos[i];
-            if (typeof photoItem === 'string' && photoItem.startsWith('data:image')) {
-              await cloudStorageService.uploadPhoto(result.bookingId, photoItem).catch(e => {
-                console.warn('[SquareBooking] GCS photo upload warning:', e.message);
-              });
-            }
-          }
+        const rawPhotos = Array.isArray(req.body?.bookingPhotos) ? req.body.bookingPhotos.slice(0, 5) : [];
+        const durablePhotoRefs: string[] = [];
 
-          // Also mirror in local cache
-          const photoMapFile = path.join(process.cwd(), 'data', 'booking_photos.json');
-          let map: Record<string, string[]> = {};
-          if (fs.existsSync(photoMapFile)) {
-            try {
-              map = JSON.parse(fs.readFileSync(photoMapFile, 'utf-8'));
-            } catch {
-              map = {};
+        if (rawPhotos.length > 0) {
+          // 1. Copy/associate any already-uploaded temporary /api/photos/temp_* images to this real Square Booking ID
+          const migratedRefs = await cloudStorageService
+            .associateTempPhotosWithBooking(result.bookingId, rawPhotos)
+            .catch((e) => {
+              console.warn('[SquareBooking] GCS temp photo association warning:', e.message);
+              return [] as string[];
+            });
+          durablePhotoRefs.push(...migratedRefs);
+
+          // 2. Upload any direct base64 data:image entries attached in the booking payload
+          const galleryToken = cloudStorageService.generateAccessToken(result.bookingId);
+          for (const photoItem of rawPhotos) {
+            if (typeof photoItem === 'string' && photoItem.startsWith('data:image')) {
+              try {
+                const uploaded = await cloudStorageService.uploadPhoto(result.bookingId, photoItem);
+                durablePhotoRefs.push(
+                  `/api/photos/${encodeURIComponent(result.bookingId)}/${encodeURIComponent(uploaded.photoKey)}?token=${galleryToken}`
+                );
+              } catch (e: any) {
+                console.warn('[SquareBooking] GCS photo upload warning:', e.message);
+              }
             }
           }
-          map[result.bookingId] = Array.from(new Set([...(map[result.bookingId] || []), ...req.body.bookingPhotos]));
-          try {
-            fs.writeFileSync(photoMapFile, JSON.stringify(map, null, 2), 'utf-8');
-          } catch {}
         }
 
-        // Save complete booking metadata to GCS to survive Cloud Run redeployments
+        // Save complete booking metadata to GCS so it survives Cloud Run restarts and redeployments
         await cloudStorageService.saveBookingMetadata(result.bookingId, {
           bookingId: result.bookingId,
           status: result.status,
@@ -1113,44 +1293,84 @@ async function startServer() {
           vehicleYear: req.body?.vehicleYear,
           vehicleCategory: req.body?.vehicleCategory,
           totalPrice: result.totalPrice,
+          photoCount: durablePhotoRefs.length,
           cartItems: req.body?.cart?.items || []
         }).catch(e => console.warn('[SquareBooking] GCS metadata save warning:', e.message));
       }
 
       res.json(result);
     } catch (err: any) {
-      console.error('[Create Booking Error]:', err.message);
-      res.status(err.status || 500).json({
+      console.error('[Create Booking Error]:', err?.message || err);
+      const fallback =
+        lang === 'en'
+          ? 'Unable to finalize your booking right now. Please try again, use the official Square portal, or call 873-657-5102.'
+          : lang === 'ua'
+          ? 'Не вдалося завершити бронювання зараз. Спробуйте ще раз, скористайтесь офіційним порталом Square або зателефонуйте 873-657-5102.'
+          : 'Impossible de finaliser la réservation pour le moment. Veuillez réessayer, utiliser le portail officiel Square ou appeler le 873-657-5102.';
+      res.status(err?.status || 500).json({
         success: false,
-        error: err.message,
-        squareErrors: err.squareErrors || [],
-        diagnostic: err.diagnostic || null
+        error: err?.isLocalized && err?.message ? err.message : fallback
       });
     }
   });
 
   // ================= CLIENT PHOTOS UPLOAD & SECURE GCS STORAGE =================
-  
-  // Upload client photos to Google Cloud Storage (with local fallback if offline)
+
+  // Simple per-IP upload rate limit (max 25 upload requests per 15 minutes)
+  const uploadRateMap = new Map<string, number[]>();
+  const checkUploadRateLimit = (ip: string): boolean => {
+    const now = Date.now();
+    const windowMs = 15 * 60 * 1000;
+    const timestamps = (uploadRateMap.get(ip) || []).filter(ts => now - ts < windowMs);
+    if (timestamps.length >= 25) return false;
+    timestamps.push(now);
+    uploadRateMap.set(ip, timestamps);
+    return true;
+  };
+
+  // Upload client photos to private Google Cloud Storage (with private local fallback if offline)
   app.post('/api/upload-photos', async (req, res) => {
     try {
-      const { photos, bookingId } = req.body;
-      if (!photos || !Array.isArray(photos)) {
+      const clientIp = ((req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || 'unknown').trim();
+      if (!checkUploadRateLimit(clientIp)) {
+        return res.status(429).json({
+          success: false,
+          error: 'Trop de téléversements récents. Veuillez patienter quelques minutes.'
+        });
+      }
+
+      const { photos, bookingId } = req.body || {};
+      if (!photos || !Array.isArray(photos) || photos.length === 0) {
         return res.status(400).json({ success: false, error: 'Une liste de photos est requise.' });
       }
 
-      const effectiveBookingId = (bookingId && typeof bookingId === 'string' && bookingId.trim()) 
-        ? bookingId.trim() 
-        : `temp_${Date.now()}`;
+      const cappedPhotos = photos.slice(0, 5);
+      const effectiveBookingId = (bookingId && typeof bookingId === 'string' && bookingId.trim())
+        ? bookingId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || `temp_${Date.now()}`
+        : `temp_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
       const token = cloudStorageService.generateAccessToken(effectiveBookingId);
 
       const uploadedResults: Array<{ photoKey: string; secureUrl: string; storageType: string }> = [];
 
-      for (let i = 0; i < photos.length; i++) {
-        const item = photos[i];
+      for (const item of cappedPhotos) {
         if (typeof item !== 'string') continue;
 
-        if (item.startsWith('data:image')) {
+        if (item.startsWith('data:image/')) {
+          const match = item.match(/^data:(image\/(?:png|jpeg|jpg|webp|heic|heif));base64,([A-Za-z0-9+/=]+)$/i);
+          if (!match) {
+            return res.status(400).json({
+              success: false,
+              error: 'Format d’image non pris en charge (PNG, JPG, WEBP ou HEIC requis).'
+            });
+          }
+          const estimatedBytes = Math.ceil((match[2].length * 3) / 4);
+          if (estimatedBytes > 10 * 1024 * 1024) {
+            return res.status(413).json({
+              success: false,
+              error: 'Chaque photo doit peser moins de 10 Mo.'
+            });
+          }
+
           const uploaded = await cloudStorageService.uploadPhoto(effectiveBookingId, item);
           const secureUrl = `/api/photos/${encodeURIComponent(effectiveBookingId)}/${encodeURIComponent(uploaded.photoKey)}?token=${token}`;
           uploadedResults.push({
@@ -1158,15 +1378,22 @@ async function startServer() {
             secureUrl,
             storageType: uploaded.storageType
           });
-        } else if (item.startsWith('/api/photos/') || item.startsWith('/uploads/')) {
-          const key = path.basename(item.split('?')[0]);
-          const secureUrl = `/api/photos/${encodeURIComponent(effectiveBookingId)}/${encodeURIComponent(key)}?token=${token}`;
-          uploadedResults.push({
-            photoKey: key,
-            secureUrl,
-            storageType: cloudStorageService.isAvailable() ? 'gcs' : 'local'
-          });
+        } else if (item.startsWith('/api/photos/')) {
+          const cleanPath = item.split('?')[0];
+          const key = path.basename(cleanPath).replace(/[^a-zA-Z0-9._-]/g, '');
+          if (key) {
+            const secureUrl = `/api/photos/${encodeURIComponent(effectiveBookingId)}/${encodeURIComponent(key)}?token=${token}`;
+            uploadedResults.push({
+              photoKey: key,
+              secureUrl,
+              storageType: cloudStorageService.isAvailable() ? 'gcs' : 'local'
+            });
+          }
         }
+      }
+
+      if (uploadedResults.length === 0) {
+        return res.status(400).json({ success: false, error: 'Aucune photo valide fournie.' });
       }
 
       res.json({
@@ -1184,14 +1411,16 @@ async function startServer() {
     }
   });
 
-  // Secure Streaming Route: Stream photo from private GCS bucket (Token required)
+  // Secure Streaming Route: Stream photo from private GCS bucket (Token or Admin Key required)
   app.get('/api/photos/:bookingId/:photoKey', async (req, res) => {
     try {
       const { bookingId, photoKey } = req.params;
       const token = (req.query.token as string) || '';
 
-      // Validate HMAC security token
-      if (!cloudStorageService.verifyAccessToken(bookingId, token)) {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      if (!cloudStorageService.verifyAccessToken(bookingId, token) && !isAdminRequest(req)) {
         return res.status(403).json({
           success: false,
           error: 'Accès non autorisé. Jeton de sécurité manquant ou invalide.'
@@ -1215,14 +1444,13 @@ async function startServer() {
     }
   });
 
-  // Get photo keys and metadata for a booking (Protected)
+  // Get photo keys and metadata for a booking (Protected by HMAC token or Admin Key)
   app.get('/api/bookings/:bookingId/photos', async (req, res) => {
     try {
       const { bookingId } = req.params;
       const token = (req.query.token as string) || '';
 
-      // Check token or admin key
-      if (!cloudStorageService.verifyAccessToken(bookingId, token)) {
+      if (!cloudStorageService.verifyAccessToken(bookingId, token) && !isAdminRequest(req)) {
         return res.status(403).json({
           success: false,
           error: 'Accès non autorisé. Jeton de sécurité manquant ou invalide.'
@@ -1241,8 +1469,8 @@ async function startServer() {
           contentType: p.contentType,
           uploadedAt: p.uploadedAt,
           storageType: p.storageType,
-          url: `/api/photos/${encodeURIComponent(bookingId)}/${encodeURIComponent(p.photoKey)}?token=${safeToken}`,
-          downloadUrl: `/api/photos/${encodeURIComponent(bookingId)}/${encodeURIComponent(p.photoKey)}?token=${safeToken}&download=1`
+          url: `/api/photos/${encodeURIComponent(bookingId)}/${encodeURIComponent(p.photoKey)}?token=${encodeURIComponent(safeToken)}`,
+          downloadUrl: `/api/photos/${encodeURIComponent(bookingId)}/${encodeURIComponent(p.photoKey)}?token=${encodeURIComponent(safeToken)}&download=1`
         }))
       });
     } catch (err: any) {
@@ -1250,10 +1478,13 @@ async function startServer() {
     }
   });
 
-  // Protected Owner Photo Gallery Page for Twilio SMS links (https://maxexpert360.ca/photos/:bookingId?token=...)
+  // Protected Owner Photo Gallery Page for Twilio SMS links (/photos/:bookingId?token=...)
   app.get('/photos/:bookingId', async (req, res) => {
     const { bookingId } = req.params;
     const token = (req.query.token as string) || '';
+
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
 
     // STRICT SECURITY: Check HMAC access token
     const isAuthorized = cloudStorageService.verifyAccessToken(bookingId, token);
@@ -1343,7 +1574,7 @@ async function startServer() {
             <div class="icon">🔒</div>
             <div class="badge">Google Cloud Storage · Accès Privé</div>
             <h1>Galerie photo privée et protégée</h1>
-            <p>L'accès aux photos du rendez-vous <strong>#${bookingId}</strong> est strictement réservé au propriétaire et requiert un jeton de sécurité HMAC valide.</p>
+            <p>L'accès aux photos du rendez-vous <strong>#${escapeHtml(bookingId)}</strong> est strictement réservé au propriétaire et requiert un jeton de sécurité HMAC valide.</p>
             <div class="box">
               <strong>Instructions pour le propriétaire :</strong><br>
               Veuillez ouvrir le lien complet reçu par <strong>SMS Twilio</strong> sur votre cellulaire. Ce lien contient la clé cryptographique temporaire autorisant la consultation des clichés haute définition.
@@ -1374,13 +1605,13 @@ async function startServer() {
         const downloadUrl = `/api/photos/${encodeURIComponent(bookingId)}/${encodeURIComponent(p.photoKey)}?token=${encodeURIComponent(token)}&download=1`;
         return `
         <div class="photo-card">
-          <div class="photo-wrapper" onclick="openModal('${viewUrl}')">
-            <img src="${viewUrl}" alt="Photo ${idx + 1}" loading="lazy" />
+          <div class="photo-wrapper" data-view-url="${escapeHtml(viewUrl)}">
+            <img src="${escapeHtml(viewUrl)}" alt="Photo ${idx + 1}" loading="lazy" />
             <div class="zoom-hint">🔍 Agrandir</div>
           </div>
           <div class="photo-footer">
             <span class="photo-num">Photo ${idx + 1} sur ${photos.length}</span>
-            <a href="${downloadUrl}" class="download-btn">⬇ Télécharger</a>
+            <a href="${escapeHtml(downloadUrl)}" class="download-btn">⬇ Télécharger</a>
           </div>
         </div>
       `;
@@ -1399,7 +1630,7 @@ async function startServer() {
       <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5">
-        <title>Galerie Privée Rendez-vous #${bookingId} | MAX EXPERT 360 MOBILE</title>
+        <title>Galerie Privée Rendez-vous #${escapeHtml(bookingId)} | MAX EXPERT 360 MOBILE</title>
         <style>
           * { box-sizing: border-box; margin: 0; padding: 0; }
           body {
@@ -1614,13 +1845,13 @@ async function startServer() {
               <div class="brand">MAX EXPERT 360 MOBILE · Galerie privée</div>
               <div class="storage-badge">🔒 Google Cloud Storage Privé</div>
             </div>
-            <h1>Photos du rendez-vous #${bookingId}</h1>
+            <h1>Photos du rendez-vous #${escapeHtml(bookingId)}</h1>
             <div class="meta-grid">
-              ${clientName ? `<div class="meta-item">Client : <strong>${clientName}</strong></div>` : ''}
-              ${clientPhone ? `<div class="meta-item">Tél : <strong>${clientPhone}</strong></div>` : ''}
-              ${bookingDate ? `<div class="meta-item">Date : <strong>${bookingDate}</strong></div>` : ''}
-              ${vehicleInfo ? `<div class="meta-item">Véhicule : <strong>${vehicleInfo}</strong></div>` : ''}
-              ${services ? `<div class="meta-item">Prestation : <strong>${services}</strong></div>` : ''}
+              ${clientName ? `<div class="meta-item">Client : <strong>${escapeHtml(clientName)}</strong></div>` : ''}
+              ${clientPhone ? `<div class="meta-item">Tél : <strong>${escapeHtml(clientPhone)}</strong></div>` : ''}
+              ${bookingDate ? `<div class="meta-item">Date : <strong>${escapeHtml(bookingDate)}</strong></div>` : ''}
+              ${vehicleInfo ? `<div class="meta-item">Véhicule : <strong>${escapeHtml(vehicleInfo)}</strong></div>` : ''}
+              ${services ? `<div class="meta-item">Prestation : <strong>${escapeHtml(services)}</strong></div>` : ''}
               <div class="meta-item">Total photos : <strong>${photos.length}</strong></div>
             </div>
           </header>
@@ -1634,26 +1865,190 @@ async function startServer() {
           </div>
         </div>
 
-        <div id="modal" onclick="closeModal()">
-          <button class="close-modal" onclick="closeModal()">✕</button>
-          <img id="modalImg" src="" alt="Agrandissement" onclick="event.stopPropagation()" />
+        <div id="modal">
+          <button type="button" id="closeModalBtn" class="close-modal">✕</button>
+          <img id="modalImg" src="" alt="Agrandissement" />
         </div>
 
         <script>
-          function openModal(src) {
-            document.getElementById('modalImg').src = src;
-            document.getElementById('modal').classList.add('open');
-          }
-          function closeModal() {
-            document.getElementById('modal').classList.remove('open');
-          }
-          document.addEventListener('keydown', function(e) {
-            if (e.key === 'Escape') closeModal();
-          });
+          (function() {
+            var modal = document.getElementById('modal');
+            var modalImg = document.getElementById('modalImg');
+            var closeBtn = document.getElementById('closeModalBtn');
+
+            function openModal(src) {
+              if (!src) return;
+              modalImg.src = src;
+              modal.classList.add('open');
+            }
+            function closeModal() {
+              modal.classList.remove('open');
+              modalImg.src = '';
+            }
+
+            document.querySelectorAll('.photo-wrapper[data-view-url]').forEach(function(el) {
+              el.addEventListener('click', function() {
+                openModal(el.getAttribute('data-view-url'));
+              });
+            });
+            if (closeBtn) closeBtn.addEventListener('click', closeModal);
+            if (modal) {
+              modal.addEventListener('click', function(e) {
+                if (e.target === modal) closeModal();
+              });
+            }
+            document.addEventListener('keydown', function(e) {
+              if (e.key === 'Escape') closeModal();
+            });
+          })();
         </script>
       </body>
       </html>
     `);
+  });
+
+  // ================= CONTACT & CALLBACK REQUESTS API =================
+  const contactRateMap = new Map<string, number[]>();
+  const checkContactRateLimit = (ip: string): boolean => {
+    const now = Date.now();
+    const windowMs = 15 * 60 * 1000;
+    const timestamps = (contactRateMap.get(ip) || []).filter(ts => now - ts < windowMs);
+    if (timestamps.length >= 10) return false;
+    timestamps.push(now);
+    contactRateMap.set(ip, timestamps);
+    return true;
+  };
+
+  app.post('/api/contact-request', async (req, res) => {
+    const lang = parseLang(req.body?.language);
+    try {
+      const clientIp = ((req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || 'unknown').trim();
+      if (!checkContactRateLimit(clientIp)) {
+        const msg =
+          lang === 'en'
+            ? 'Too many requests. Please wait a few minutes or call 873-657-5102.'
+            : lang === 'ua'
+            ? 'Забагато запитів. Зачекайте кілька хвилин або зателефонуйте 873-657-5102.'
+            : 'Trop de demandes. Veuillez patienter quelques minutes ou appeler le 873-657-5102.';
+        return res.status(429).json({ success: false, error: msg });
+      }
+
+      const { name, phone, email, serviceType, address, message, source } = req.body || {};
+      const cleanName = typeof name === 'string' ? name.trim().slice(0, 120) : '';
+      const cleanPhone = typeof phone === 'string' ? phone.trim().slice(0, 40) : '';
+      const cleanEmail = typeof email === 'string' ? email.trim().slice(0, 150) : '';
+      const cleanService = typeof serviceType === 'string' ? serviceType.trim().slice(0, 80) : '';
+      const cleanAddress = typeof address === 'string' ? address.trim().slice(0, 200) : '';
+      const cleanMessage = typeof message === 'string' ? message.trim().slice(0, 1500) : '';
+      const cleanSource: 'contact_form' | 'quick_callback' =
+        source === 'quick_callback' ? 'quick_callback' : 'contact_form';
+
+      if (!cleanPhone || cleanPhone.replace(/\D/g, '').length < 7) {
+        const msg =
+          lang === 'en'
+            ? 'Please enter a valid phone number.'
+            : lang === 'ua'
+            ? 'Будь ласка, введіть дійсний номер телефону.'
+            : 'Veuillez entrer un numéro de téléphone valide.';
+        return res.status(400).json({ success: false, error: msg });
+      }
+
+      if (cleanSource === 'contact_form' && cleanName.length < 2) {
+        const msg =
+          lang === 'en'
+            ? 'Please enter your full name.'
+            : lang === 'ua'
+            ? 'Будь ласка, введіть ваше імʼя.'
+            : 'Veuillez entrer votre nom complet.';
+        return res.status(400).json({ success: false, error: msg });
+      }
+
+      // 1. Dispatch SMS to owner if Twilio is configured
+      const smsOutcome = await ownerNotificationService.notifyOwnerOfContactRequest({
+        name: cleanName,
+        phone: cleanPhone,
+        email: cleanEmail,
+        serviceType: cleanService,
+        address: cleanAddress,
+        message: cleanMessage,
+        source: cleanSource
+      });
+
+      // 2. Persist request to data/contact_requests.json so leads survive restarts
+      const dataDir = path.join(process.cwd(), 'data');
+      if (!fs.existsSync(dataDir)) {
+        fs.mkdirSync(dataDir, { recursive: true });
+      }
+      const contactFile = path.join(dataDir, 'contact_requests.json');
+      let existing: any[] = [];
+      if (fs.existsSync(contactFile)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(contactFile, 'utf-8'));
+          if (Array.isArray(parsed)) existing = parsed;
+        } catch {
+          existing = [];
+        }
+      }
+      const record = {
+        id: `lead_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        createdAt: new Date().toISOString(),
+        source: cleanSource,
+        name: cleanName,
+        phone: cleanPhone,
+        email: cleanEmail || undefined,
+        serviceType: cleanService || undefined,
+        address: cleanAddress || undefined,
+        message: cleanMessage || undefined,
+        smsNotified: smsOutcome.sent
+      };
+      existing.push(record);
+      fs.writeFileSync(contactFile, JSON.stringify(existing.slice(-500), null, 2), { encoding: 'utf-8', mode: 0o600 });
+
+      return res.json({
+        success: true,
+        requestId: record.id,
+        smsNotified: smsOutcome.sent
+      });
+    } catch (err: any) {
+      console.error('[ContactRequest Error]:', err.message);
+      const msg =
+        lang === 'en'
+          ? 'Unable to submit your request right now. Please call Max directly at 873-657-5102.'
+          : lang === 'ua'
+          ? 'Не вдалося надіслати запит зараз. Будь ласка, зателефонуйте Максу: 873-657-5102.'
+          : 'Impossible d’envoyer votre demande pour le moment. Veuillez appeler Max au 873-657-5102.';
+      return res.status(500).json({ success: false, error: msg });
+    }
+  });
+
+  // Always return clean JSON 404 for unknown /api/* routes (never HTML)
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({
+      success: false,
+      error: 'Point de terminaison API introuvable.'
+    });
+  });
+
+  // Global JSON error handler for malformed JSON bodies / oversized payloads / unexpected Express errors
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) return next(err);
+    if (err?.type === 'entity.too.large') {
+      return res.status(413).json({
+        success: false,
+        error: 'Fichiers ou requête trop volumineux. Veuillez réduire la taille des photos.'
+      });
+    }
+    if (err instanceof SyntaxError && 'body' in err) {
+      return res.status(400).json({
+        success: false,
+        error: 'Requête JSON invalide.'
+      });
+    }
+    console.error('[Express Error Handler]:', err?.message || err);
+    return res.status(err?.status || 500).json({
+      success: false,
+      error: 'Erreur interne du serveur. Veuillez réessayer.'
+    });
   });
 
   // ================= VITE / STATIC SERVING =================
@@ -1690,4 +2085,11 @@ async function startServer() {
   });
 }
 
-startServer();
+process.on('unhandledRejection', (reason) => {
+  console.error('[Server Unhandled Rejection]:', reason);
+});
+
+startServer().catch((err) => {
+  console.error('[Server Startup Fatal Error]:', err);
+  process.exit(1);
+});
