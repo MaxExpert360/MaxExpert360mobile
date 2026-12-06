@@ -2,9 +2,263 @@ import crypto from 'crypto';
 import { resolveServiceVariation, LiveSquareVariation } from './squareCatalogMapping';
 import { customerDb } from './customerDb';
 import { googleMapsService } from './mapsService';
-import { validateBookingSchedule, getEasternTimeOffset, formatSquareSlotToQuebecTime } from './bookingSchedule';
+import {
+  validateBookingSchedule,
+  getEasternTimeOffset,
+  formatSquareSlotToQuebecTime,
+  doesDurationFitInSlot,
+  filterSlotsForDuration
+} from './bookingSchedule';
 import { squareOAuthService } from './squareOAuthService';
-import { ownerNotificationService } from './ownerNotificationService';
+import { ownerNotificationService, OwnerBookingNotificationParams } from './ownerNotificationService';
+import { adminSettingsService, sanitizeWorkerCount } from './adminSettings';
+import { WINTER_MODE } from '../src/config/winterMode';
+
+export interface NormalizedBookingItem {
+  id: string;
+  category: string;
+  name: string;
+  details: string;
+  quantity: number;
+  unitPrice: number;
+  totalPrice: number;
+  isExtra: boolean;
+}
+
+export interface BuiltSquareBookingArtifacts {
+  normalizedItems: NormalizedBookingItem[];
+  mainPackageDisplayName: string;
+  extraServicesDetails: string[];
+  itemizedLines: string[];
+  rawSubtotal: number;
+  minimumAdjustment: number;
+  calculatedTotal: number;
+  workerCount: number;
+  totalJobMinutes: number;
+  durationLabel: string;
+  hasVehicleInCart: boolean;
+  excludeVehicleInfo: boolean;
+  customerNote: string;
+  sellerNote: string;
+  ownerNotificationParams: Omit<OwnerBookingNotificationParams, 'bookingId'>;
+}
+
+function roundCad(val: number): number {
+  return Math.round((Number(val) || 0) * 100) / 100;
+}
+
+function formatCad(val: number): string {
+  const rounded = roundCad(val);
+  return rounded % 1 === 0 ? String(rounded) : rounded.toFixed(2);
+}
+
+function resolveLocalizedString(raw: unknown, lang: 'fr' | 'ua' | 'en' = 'fr', fallback = ''): string {
+  if (typeof raw === 'string') return raw.trim();
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    const candidate = obj[lang] ?? obj.fr ?? obj.en ?? obj.ua;
+    if (typeof candidate === 'string') return candidate.trim();
+  }
+  return fallback;
+}
+
+function isExtraCartItem(item: any): boolean {
+  const id = String(item?.id || item?.serviceId || '').toLowerCase();
+  const cat = String(item?.category || '').toLowerCase();
+  return (
+    cat === 'extra' ||
+    cat === 'addon' ||
+    id.startsWith('extra_') ||
+    id.startsWith('stain_') ||
+    id.startsWith('odor_') ||
+    ['pet_hair', 'excessive_dirt', 'difficult_stains', 'stains', 'odor_neutralization', 'child_seat', 'heavy_dirt'].includes(id)
+  );
+}
+
+export function buildSquareBookingArtifacts(
+  input: BookingRequestInput,
+  workerCountOverride?: number
+): BuiltSquareBookingArtifacts {
+  const lang = input.language || 'fr';
+  const rawItems = Array.isArray(input.cart?.items) ? input.cart.items : [];
+
+  const normalizedItems: NormalizedBookingItem[] = rawItems
+    .map((item: any) => {
+      const qty = Math.max(1, Number(item?.quantity) || 1);
+      const rawUnit = Number(item?.unitPrice);
+      const rawTotal = Number(item?.totalPrice ?? item?.finalPrice ?? item?.basePrice);
+      const totalPrice = Number.isFinite(rawTotal) && rawTotal >= 0
+        ? roundCad(rawTotal)
+        : Number.isFinite(rawUnit) && rawUnit >= 0
+        ? roundCad(rawUnit * qty)
+        : 0;
+      const unitPrice = Number.isFinite(rawUnit) && rawUnit >= 0
+        ? roundCad(rawUnit)
+        : roundCad(totalPrice / qty);
+      const name = resolveLocalizedString(item?.name, lang, String(item?.serviceName || item?.id || 'Service'));
+      const details = resolveLocalizedString(item?.details, lang, '');
+
+      return {
+        id: String(item?.id || item?.serviceId || 'service'),
+        category: String(item?.category || 'furniture').toLowerCase(),
+        name,
+        details,
+        quantity: qty,
+        unitPrice,
+        totalPrice,
+        isExtra: isExtraCartItem(item)
+      };
+    });
+
+  const computedSubtotal = roundCad(normalizedItems.reduce((sum, it) => sum + it.totalPrice, 0));
+  const rawSubtotal = normalizedItems.length > 0
+    ? computedSubtotal
+    : roundCad(Number(input.cart?.subtotal) || 0);
+
+  const carpetOnly = normalizedItems.length > 0 && normalizedItems.every(it => it.category === 'carpet');
+  const minimumAdjustment = carpetOnly && rawSubtotal > 0 && rawSubtotal < 80
+    ? roundCad(80 - rawSubtotal)
+    : 0;
+  const calculatedTotal = roundCad(rawSubtotal + minimumAdjustment);
+
+  const workerCount = sanitizeWorkerCount(
+    workerCountOverride ?? adminSettingsService.getWorkerCount(),
+    1
+  );
+
+  // Formula: total service price (pre-tax) / 50 CAD per man-hour / internal workerCount
+  const basisPrice = rawSubtotal > 0 ? rawSubtotal : calculatedTotal;
+  const formulaMinutes = basisPrice > 0 ? Math.round(((basisPrice / 50) * 60) / workerCount) : 0;
+  const totalJobMinutes = Math.max(
+    15,
+    formulaMinutes > 0
+      ? formulaMinutes
+      : Math.round(Number((input.cart as any)?.durationMinutes) || Number((input.cart as any)?.durationMinutesRange?.max) || 60)
+  );
+
+  const durH = Math.floor(totalJobMinutes / 60);
+  const durM = totalJobMinutes % 60;
+  const durationLabel = durH === 0 ? `${durM} min` : durM === 0 ? `${durH} h` : `${durH} h ${durM} min`;
+
+  const mainItems = normalizedItems.filter(it => !it.isExtra);
+  const extraItems = normalizedItems.filter(it => it.isExtra);
+  const primaryItem = mainItems[0] || normalizedItems[0];
+  const mainPackageDisplayName = primaryItem ? primaryItem.name : '';
+
+  const itemizedLines = normalizedItems.map(it => {
+    const detailsSegment = it.details && it.details.toLowerCase() !== it.name.toLowerCase()
+      ? ` [${it.details}]`
+      : '';
+    return `${it.name}${detailsSegment} — ${it.quantity} × ${formatCad(it.unitPrice)} $ = ${formatCad(it.totalPrice)} $ CAD`;
+  });
+
+  const extraServicesDetails = extraItems.map(ex => {
+    const detailsSegment = ex.details ? ` [${ex.details}]` : '';
+    return `${ex.name}${detailsSegment} (x${ex.quantity}) : +${formatCad(ex.totalPrice)} $ CAD`;
+  });
+
+  const hasVehicleInCart = normalizedItems.some(it => it.category === 'auto' || it.category === 'truck');
+  const excludeVehicleInfo = WINTER_MODE || Boolean(input.winterMode) || !hasVehicleInCart;
+
+  const finalPostalCode = (input.confirmedPostalCode || input.postalCode || '').trim();
+  const vehicleDesc = excludeVehicleInfo
+    ? ''
+    : [
+        input.vehicleCategory ? `Type : ${input.vehicleCategory}` : '',
+        input.vehicleMake ? `Marque : ${input.vehicleMake}` : '',
+        input.vehicleModel ? `Modèle : ${input.vehicleModel}` : '',
+        input.vehicleYear ? `Année : ${input.vehicleYear}` : '',
+        !input.vehicleMake && !input.vehicleModel && input.vehicleMakeModel ? `Objet : ${input.vehicleMakeModel}` : ''
+      ]
+        .filter(Boolean)
+        .join(' | ');
+
+  const minAdjLine = minimumAdjustment > 0
+    ? `Ajustement minimum de déplacement : +${formatCad(minimumAdjustment)} $ CAD`
+    : '';
+  const subtotalLine = minimumAdjustment > 0
+    ? `Sous-total services : ${formatCad(rawSubtotal)} $ CAD`
+    : '';
+
+  const customerNote = [
+    '=== MAXEXPERT360 SERVICE MOBILE ===',
+    ...itemizedLines.map(line => `• ${line}`),
+    subtotalLine,
+    minAdjLine,
+    `Prix total : ${formatCad(calculatedTotal)} $ CAD`,
+    `Durée estimée : ${durationLabel}${workerCount > 1 ? ` (${workerCount} techniciens)` : ''}`,
+    vehicleDesc ? `Détails : ${vehicleDesc}` : '',
+    input.notes?.trim() ? `Instructions : ${input.notes.trim()}` : ''
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const sellerNote = [
+    `Adresse intervention : ${input.serviceAddress}${finalPostalCode ? ` (${finalPostalCode})` : ''}`,
+    `Client : ${input.clientName} (${input.clientPhone})`,
+    ...itemizedLines.map(line => `• ${line}`),
+    subtotalLine,
+    minAdjLine,
+    vehicleDesc ? `Détails : ${vehicleDesc}` : '',
+    `Créneau souhaité : ${input.preferredTimeSlot}`,
+    `Durée totale estimée : ${durationLabel} (${totalJobMinutes} min${workerCount > 1 ? `, ${workerCount} techniciens` : ''})`,
+    `Total Devis : ${formatCad(calculatedTotal)} $ CAD`,
+    input.notes?.trim() ? `Notes client : ${input.notes.trim()}` : ''
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const servicesSummary = normalizedItems.map(it => it.name).join(', ');
+
+  const ownerNotificationParams: Omit<OwnerBookingNotificationParams, 'bookingId'> = {
+    clientName: input.clientName,
+    clientPhone: input.clientPhone,
+    clientEmail: input.clientEmail,
+    serviceAddress: input.serviceAddress,
+    postalCode: finalPostalCode || undefined,
+    preferredDate: input.preferredDate,
+    preferredTimeSlot: input.preferredTimeSlot,
+    excludeVehicleInfo,
+    ...(excludeVehicleInfo
+      ? {}
+      : {
+          vehicleMakeModel: input.vehicleMakeModel,
+          vehicleMake: input.vehicleMake,
+          vehicleModel: input.vehicleModel,
+          vehicleYear: input.vehicleYear,
+          vehicleCategory: input.vehicleCategory
+        }),
+    packageName: mainPackageDisplayName,
+    itemizedLines,
+    extraServicesDetails,
+    servicesSummary,
+    subtotal: rawSubtotal,
+    minimumAdjustment,
+    totalPrice: calculatedTotal,
+    durationLabel: workerCount > 1 ? `${durationLabel} (${workerCount} techniciens)` : durationLabel,
+    workerCount,
+    notes: input.notes?.trim() || undefined,
+    photoCount: Array.isArray(input.bookingPhotos) ? input.bookingPhotos.length : 0
+  };
+
+  return {
+    normalizedItems,
+    mainPackageDisplayName,
+    extraServicesDetails,
+    itemizedLines,
+    rawSubtotal,
+    minimumAdjustment,
+    calculatedTotal,
+    workerCount,
+    totalJobMinutes,
+    durationLabel,
+    hasVehicleInCart,
+    excludeVehicleInfo,
+    customerNote,
+    sellerNote,
+    ownerNotificationParams
+  };
+}
 
 /**
  * Interface for Square API Booking Payload & Responses
@@ -25,6 +279,7 @@ export interface BookingRequestInput {
   vehicleModel?: string;
   vehicleYear?: string;
   vehicleCategory?: string;
+  winterMode?: boolean;
   notes?: string;
   bookingPhotos?: string[];
   cart: {
@@ -32,6 +287,7 @@ export interface BookingRequestInput {
       id: string;
       category: string;
       name: { fr: string; ua: string; en: string };
+      details?: string | { fr?: string; ua?: string; en?: string };
       quantity: number;
       unitPrice: number;
       totalPrice: number;
@@ -39,6 +295,8 @@ export interface BookingRequestInput {
     totalPrice: number;
     subtotal: number;
     minimumAdjustment: number;
+    durationMinutes?: number;
+    workerCount?: number;
     currency?: string;
     estimatedDuration?: {
       fr: string;
@@ -537,6 +795,7 @@ export class SquareBookingsService {
     date: string; // YYYY-MM-DD
     locationId: string;
     serviceVariationIds: string[];
+    durationMinutes?: number;
     lang?: 'fr' | 'ua' | 'en';
   }) {
     const lang = params.lang || 'fr';
@@ -561,7 +820,10 @@ export class SquareBookingsService {
     if (effectiveVariationIds.length === 0) {
       const liveVars = await this.getLiveCatalogVariations();
       if (liveVars.length > 0) {
-        effectiveVariationIds = [liveVars[0].id];
+        const shortestFirst = [...liveVars].sort(
+          (a, b) => (a.durationMinutes || 999) - (b.durationMinutes || 999)
+        );
+        effectiveVariationIds = [shortestFirst[0].id];
       }
     }
 
@@ -612,14 +874,21 @@ export class SquareBookingsService {
           const fallbackData = await fallbackRes.json().catch(() => ({}));
           if (fallbackRes.ok) {
             const rawFallback = fallbackData.availabilities || [];
-            const filteredFallback = rawFallback.filter((item: any) => {
-              if (!item?.start_at) return false;
-              const { value } = formatSquareSlotToQuebecTime(item.start_at);
-              return validateBookingSchedule(date, value).isValid;
-            });
+            const filteredFallback = rawFallback
+              .map((item: any) => ({
+                item,
+                value: item?.start_at ? formatSquareSlotToQuebecTime(item.start_at).value : ''
+              }))
+              .filter(({ value }: any) => Boolean(value) && validateBookingSchedule(date, value).isValid);
+
+            const durationFilteredFallback =
+              typeof params.durationMinutes === 'number' && params.durationMinutes > 0
+                ? filterSlotsForDuration(filteredFallback, date, params.durationMinutes)
+                : filteredFallback;
+
             return {
-              availabilities: filteredFallback,
-              count: filteredFallback.length,
+              availabilities: durationFilteredFallback.map((entry: any) => entry.item),
+              count: durationFilteredFallback.length,
               date
             };
           }
@@ -639,15 +908,21 @@ export class SquareBookingsService {
       }
 
       const rawAvailabilities = data.availabilities || [];
-      const filteredAvailabilities = rawAvailabilities.filter((item: any) => {
-        if (!item?.start_at) return false;
-        const { value } = formatSquareSlotToQuebecTime(item.start_at);
-        return validateBookingSchedule(date, value).isValid;
-      });
+      const scheduleValidAvailabilities = rawAvailabilities
+        .map((item: any) => ({
+          item,
+          value: item?.start_at ? formatSquareSlotToQuebecTime(item.start_at).value : ''
+        }))
+        .filter(({ value }: any) => Boolean(value) && validateBookingSchedule(date, value).isValid);
+
+      const durationFilteredAvailabilities =
+        typeof params.durationMinutes === 'number' && params.durationMinutes > 0
+          ? filterSlotsForDuration(scheduleValidAvailabilities, date, params.durationMinutes)
+          : scheduleValidAvailabilities;
 
       return {
-        availabilities: filteredAvailabilities,
-        count: filteredAvailabilities.length,
+        availabilities: durationFilteredAvailabilities.map((entry: any) => entry.item),
+        count: durationFilteredAvailabilities.length,
         date
       };
     } catch (err: any) {
@@ -1058,48 +1333,33 @@ export class SquareBookingsService {
 
     const primaryTeamMemberId = teamMembers.find(t => t.isBookable)?.id || teamMembers[0]?.id || 'TMFJ6AiDibVJenrB';
 
-    // 4. Calculate appointment segments and itemized breakdown
-    const isExtraItem = (item: any) => {
-      const id = String(item.id || item.serviceId || '').toLowerCase();
-      const cat = String(item.category || '').toLowerCase();
-      return (
-        cat === 'extra' ||
-        cat === 'addon' ||
-        id.startsWith('extra_') ||
-        id.startsWith('stain_') ||
-        id.startsWith('odor_') ||
-        ['pet_hair', 'excessive_dirt', 'difficult_stains', 'stains', 'odor_neutralization', 'child_seat'].includes(id)
-      );
-    };
+    // 4. Compute validated totals, internal-admin worker duration, Square notes & owner summary
+    const artifacts = buildSquareBookingArtifacts(input);
+    const {
+      normalizedItems,
+      totalJobMinutes,
+      calculatedTotal,
+      customerNote,
+      sellerNote,
+      ownerNotificationParams
+    } = artifacts;
 
-    const mainItems = (input.cart?.items || []).filter(item => !isExtraItem(item));
-    const extraItems = (input.cart?.items || []).filter(item => isExtraItem(item));
-    const primaryItem = mainItems[0] || input.cart?.items?.[0];
-
-    let totalJobMinutes = 0;
-    if (typeof (input.cart as any)?.durationMinutes === 'number' && (input.cart as any).durationMinutes > 0) {
-      totalJobMinutes = (input.cart as any).durationMinutes;
-    } else if ((input.cart as any)?.durationMinutesRange?.max) {
-      totalJobMinutes = (input.cart as any).durationMinutesRange.max;
-    } else {
-      let mainMin = 180;
-      if (primaryItem) {
-        const pId = String((primaryItem as any).id || '').toLowerCase();
-        if (pId.includes('express')) mainMin = 90;
-        else if (pId.includes('remise')) mainMin = 300;
-        else if (pId.includes('interieur')) mainMin = 150;
-        else mainMin = 180;
-      }
-      let extrasMin = 0;
-      for (const ex of extraItems) {
-        const exId = String((ex as any).id || '').toLowerCase();
-        const qty = ex.quantity || 1;
-        if (exId.includes('child_seat')) extrasMin += 30 * qty;
-        else extrasMin += 60 * qty;
-      }
-      totalJobMinutes = mainMin + extrasMin;
+    // Reject bookings whose duration exceeds the selected day's working window (require custom coordination instead of creating an invalid booking)
+    const durationFit = doesDurationFitInSlot(input.preferredDate, effectiveTimeSlot, totalJobMinutes);
+    if (!durationFit.fits) {
+      const customCoordMsg =
+        lang === 'en'
+          ? 'This order duration exceeds the available working hours for the selected date/slot. Please choose another date or call 873-657-5102 for custom scheduling.'
+          : lang === 'ua'
+          ? 'Тривалість цього замовлення перевищує доступний робочий час обраної дати або слота. Оберіть інший день або зателефонуйте 873-657-5102 для індивідуального узгодження.'
+          : 'La durée de cette commande dépasse les heures disponibles pour la date ou le créneau choisi. Veuillez sélectionner une autre date ou appeler le 873-657-5102 pour une planification sur mesure.';
+      const err: any = new Error(customCoordMsg);
+      err.status = 400;
+      err.isValidationError = true;
+      err.isLocalized = true;
+      err.requiresCustomCoordination = true;
+      throw err;
     }
-    totalJobMinutes = Math.max(60, Math.min(480, totalJobMinutes));
 
     const segments: Array<{
       duration_minutes: number;
@@ -1108,17 +1368,10 @@ export class SquareBookingsService {
       team_member_id: string;
     }> = [];
 
-    const extraServicesDetails: string[] = [];
-    let mainPackageDisplayName = '';
-
-    if (primaryItem) {
-      const pId = (primaryItem as any).id || (primaryItem as any).serviceId || '';
-      const pCat = (primaryItem as any).category || input.vehicleCategory || 'auto';
-      const resolvedPrimary = resolveServiceVariation(pId, pCat, liveCatalog, primaryTeamMemberId);
-
-      mainPackageDisplayName = typeof primaryItem.name === 'object' && primaryItem.name !== null
-        ? ((primaryItem.name as any)[lang] || (primaryItem.name as any).fr || 'Service')
-        : (primaryItem.name || (primaryItem as any).serviceName || 'Service');
+    const primaryNorm = normalizedItems.find(it => !it.isExtra) || normalizedItems[0];
+    if (primaryNorm) {
+      const pCat = primaryNorm.category || (artifacts.excludeVehicleInfo ? 'furniture' : input.vehicleCategory || 'auto');
+      const resolvedPrimary = resolveServiceVariation(primaryNorm.id, pCat, liveCatalog, primaryTeamMemberId);
 
       segments.push({
         duration_minutes: totalJobMinutes,
@@ -1128,23 +1381,16 @@ export class SquareBookingsService {
       });
     }
 
-    for (const ex of extraItems) {
-      const exName = typeof ex.name === 'object' && ex.name !== null
-        ? ((ex.name as any)[lang] || (ex.name as any).fr || 'Option supplémentaire')
-        : (ex.name || 'Option supplémentaire');
-      const exPrice = ex.totalPrice ?? (ex as any).finalPrice ?? (ex as any).basePrice ?? 0;
-      const exQty = ex.quantity || 1;
-      extraServicesDetails.push(`${exName} (x${exQty}) : +${exPrice} $ CAD`);
-    }
-
     if (segments.length === 0) {
-      const fallbackVar = liveCatalog[0];
-      if (fallbackVar) {
+      const shortestCatalogVar = [...liveCatalog].sort(
+        (a, b) => (a.durationMinutes || 999) - (b.durationMinutes || 999)
+      )[0];
+      if (shortestCatalogVar) {
         segments.push({
-          duration_minutes: totalJobMinutes || 180,
-          service_variation_id: fallbackVar.id,
-          service_variation_version: fallbackVar.version || 1,
-          team_member_id: fallbackVar.teamMemberIds?.[0] || primaryTeamMemberId
+          duration_minutes: totalJobMinutes || 60,
+          service_variation_id: shortestCatalogVar.id,
+          service_variation_version: shortestCatalogVar.version || 1,
+          team_member_id: shortestCatalogVar.teamMemberIds?.[0] || primaryTeamMemberId
         });
       }
     }
@@ -1152,44 +1398,7 @@ export class SquareBookingsService {
     // 5. Start time in Eastern Time (America/Toronto)
     const startAt = scheduleCheck.startAtIso;
 
-    // 6. Detailed notes
-    const calculatedTotal = input.cart?.totalPrice ?? (input.cart as any)?.summary?.finalPrice ?? (input.cart as any)?.total ?? (
-      (input.cart?.items || []).reduce((sum, item) => sum + (item.totalPrice ?? (item as any).finalPrice ?? (item as any).basePrice ?? 0), 0)
-    );
-
-    const itemizedLines = (input.cart?.items || []).map((it: any) => {
-      const nm = typeof it.name === 'object' && it.name !== null ? (it.name[lang] || it.name.fr || it.id) : (it.name || it.id);
-      return `• ${nm} (x${it.quantity || 1}) : ${it.totalPrice ?? 0} $ CAD`;
-    });
-
-    const durationLabel = input.cart?.estimatedDuration?.fr || input.cart?.estimatedDuration?.en || '';
-    const vehicleDesc = [
-      input.vehicleCategory ? `Type : ${input.vehicleCategory}` : '',
-      input.vehicleMake ? `Marque : ${input.vehicleMake}` : '',
-      input.vehicleModel ? `Modèle : ${input.vehicleModel}` : '',
-      input.vehicleYear ? `Année : ${input.vehicleYear}` : '',
-      !input.vehicleMake && !input.vehicleModel && input.vehicleMakeModel ? `Objet : ${input.vehicleMakeModel}` : ''
-    ].filter(Boolean).join(' | ');
-
-    const customerNote = [
-      `=== MAXEXPERT360 SERVICE MOBILE ===`,
-      ...itemizedLines,
-      `Prix total : ${calculatedTotal} $ CAD`,
-      durationLabel ? `Durée estimée : ${durationLabel}` : '',
-      vehicleDesc ? `Détails : ${vehicleDesc}` : '',
-      input.notes ? `Instructions : ${input.notes}` : ''
-    ].filter(Boolean).join('\n');
-
-    const sellerNote = [
-      `Adresse intervention : ${input.serviceAddress} ${finalPostalCode ? `(${finalPostalCode})` : ''}`,
-      `Client : ${input.clientName} (${input.clientPhone})`,
-      vehicleDesc ? `Détails : ${vehicleDesc}` : '',
-      `Créneau souhaité : ${input.preferredTimeSlot}`,
-      durationLabel ? `Durée totale estimée : ${durationLabel}` : '',
-      `Total Devis : ${calculatedTotal} $ CAD`
-    ].filter(Boolean).join('\n');
-
-    // 7. Deterministic idempotency_key prevents duplicate bookings on retry
+    // 6. Deterministic idempotency_key prevents duplicate bookings on retry
     const bookingPayload = {
       idempotency_key: deterministicIdempotencyKey,
       booking: {
@@ -1202,7 +1411,7 @@ export class SquareBookingsService {
       }
     };
 
-    // 8. Pre-flight Validation
+    // 7. Pre-flight Validation
     const validation = this.validateBookingPayloadBeforeSquare(bookingPayload);
     if (!validation.isValid) {
       console.error('[Square Pre-Flight Validation FAILED]:', JSON.stringify({
@@ -1218,7 +1427,7 @@ export class SquareBookingsService {
       throw errorObj;
     }
 
-    // 9. Send validated request to Square API (POST /v2/bookings)
+    // 8. Send validated request to Square API (POST /v2/bookings)
     let bookingRes: globalThis.Response;
     let bookingData: any;
     try {
@@ -1244,7 +1453,7 @@ export class SquareBookingsService {
 
       // Save customer booking intent in local database so the request is never lost
       try {
-        const itemNames = (input.cart?.items || []).map(it => (typeof it.name === 'object' ? (it.name.fr || it.name.en) : it.name));
+        const itemNames = normalizedItems.map(it => it.name);
         customerDb.recordBooking(input.clientPhone, {
           bookingId: `pending_${Date.now()}`,
           date: input.preferredDate,
@@ -1281,7 +1490,7 @@ export class SquareBookingsService {
 
     // Record booking in local customer database
     try {
-      const itemNames = (input.cart?.items || []).map(it => typeof it.name === 'object' ? (it.name.fr || it.name.en) : it.name);
+      const itemNames = normalizedItems.map(it => it.name);
       customerDb.recordBooking(input.clientPhone, {
         bookingId: createdBooking.id,
         date: input.preferredDate,
@@ -1296,29 +1505,9 @@ export class SquareBookingsService {
 
     // Trigger owner SMS notification strictly AFTER Square confirms the booking
     try {
-      const servicesSummary = (input.cart?.items || [])
-        .map(it => (typeof it.name === 'object' ? (it.name.fr || it.name.en) : it.name))
-        .join(', ');
-
       await ownerNotificationService.notifyOwnerOfNewBooking({
         bookingId: createdBooking.id,
-        clientName: input.clientName,
-        clientPhone: input.clientPhone,
-        clientEmail: input.clientEmail,
-        serviceAddress: input.serviceAddress,
-        preferredDate: input.preferredDate,
-        preferredTimeSlot: input.preferredTimeSlot,
-        vehicleMakeModel: input.vehicleMakeModel,
-        vehicleMake: input.vehicleMake,
-        vehicleModel: input.vehicleModel,
-        vehicleYear: input.vehicleYear,
-        vehicleCategory: input.vehicleCategory,
-        packageName: mainPackageDisplayName,
-        extraServicesDetails,
-        servicesSummary,
-        totalPrice: calculatedTotal,
-        durationLabel,
-        photoCount: Array.isArray(input.bookingPhotos) ? input.bookingPhotos.length : 0
+        ...ownerNotificationParams
       });
     } catch (notifErr: any) {
       console.warn('[OwnerNotification] Failed to send owner alert:', notifErr.message);

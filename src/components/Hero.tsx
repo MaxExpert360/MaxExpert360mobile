@@ -18,7 +18,7 @@ import { WINTER_MODE } from '../config/winterMode';
 interface HeroProps {
   currentLang: Language;
   onOpenBooking: () => void;
-  onOpenCalculator?: (tab?: 'auto' | 'furniture' | 'carpet' | 'mattress' | 'truck') => void;
+  onOpenCalculator?: (tab?: 'auto' | 'furniture' | 'carpet' | 'stairs' | 'mattress' | 'truck') => void;
   onOpenWriteReview?: () => void;
 }
 

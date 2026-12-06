@@ -2,12 +2,15 @@ import fs from 'fs';
 import path from 'path';
 import { cloudStorageService } from './cloudStorage';
 
+import { WINTER_MODE } from '../src/config/winterMode';
+
 export interface OwnerBookingNotificationParams {
   bookingId: string;
   clientName: string;
   clientPhone: string;
   clientEmail?: string;
   serviceAddress: string;
+  postalCode?: string;
   preferredDate: string; // YYYY-MM-DD
   preferredTimeSlot: string; // e.g. "16:30"
   vehicleMakeModel?: string;
@@ -15,12 +18,168 @@ export interface OwnerBookingNotificationParams {
   vehicleModel?: string;
   vehicleYear?: string;
   vehicleCategory?: string;
+  excludeVehicleInfo?: boolean;
   packageName?: string;
+  itemizedLines?: string[];
   extraServicesDetails?: string[];
   servicesSummary: string;
+  subtotal?: number;
+  minimumAdjustment?: number;
   totalPrice?: number;
   durationLabel?: string;
+  workerCount?: number;
+  notes?: string;
   photoCount?: number;
+}
+
+function formatFrenchDateStatic(dateStr: string): string {
+  try {
+    const clean = (dateStr || '').trim().split('T')[0];
+    const [, month, day] = clean.split('-').map(Number);
+    const months = [
+      'janvier', 'février', 'mars', 'avril', 'mai', 'juin',
+      'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'
+    ];
+    if (day && month && months[month - 1]) {
+      return `${day} ${months[month - 1]}`;
+    }
+  } catch {
+    // fallback
+  }
+  return dateStr;
+}
+
+function formatCadAmount(amount: number): string {
+  return amount % 1 === 0 ? String(amount) : amount.toFixed(2);
+}
+
+export function composeOwnerBookingSmsMessage(
+  params: OwnerBookingNotificationParams,
+  galleryUrl?: string
+): string {
+  const {
+    bookingId,
+    clientName,
+    clientPhone,
+    clientEmail,
+    serviceAddress,
+    postalCode,
+    preferredDate,
+    preferredTimeSlot,
+    vehicleMakeModel,
+    vehicleMake,
+    vehicleModel,
+    vehicleYear,
+    vehicleCategory,
+    excludeVehicleInfo,
+    packageName,
+    itemizedLines = [],
+    extraServicesDetails = [],
+    servicesSummary,
+    subtotal,
+    minimumAdjustment,
+    totalPrice,
+    durationLabel,
+    notes,
+    photoCount = 0
+  } = params;
+
+  const formattedDate = formatFrenchDateStatic(preferredDate);
+  const timeDisplay = preferredTimeSlot.includes('h') ? preferredTimeSlot : preferredTimeSlot.replace(':', 'h');
+  const addressDisplay = postalCode && serviceAddress && !serviceAddress.toUpperCase().includes(postalCode.toUpperCase())
+    ? `${serviceAddress} (${postalCode})`
+    : (serviceAddress || 'Drummondville');
+
+  const lines: string[] = [
+    'NOUVEAU RENDEZ-VOUS MAXEXPERT360',
+    `Client : ${clientName || 'Client'}`,
+    `Téléphone : ${clientPhone || 'Non spécifié'}`
+  ];
+
+  if (clientEmail && clientEmail.trim()) {
+    lines.push(`Courriel : ${clientEmail.trim()}`);
+  }
+
+  lines.push(`Adresse : ${addressDisplay}`);
+
+  // Strictly suppress all vehicle fields during WINTER_MODE or residential-only bookings
+  const shouldIncludeVehicle =
+    !WINTER_MODE &&
+    !excludeVehicleInfo &&
+    Boolean(vehicleCategory || vehicleMake || vehicleModel || vehicleYear || vehicleMakeModel);
+
+  if (shouldIncludeVehicle) {
+    const catDisplay =
+      vehicleCategory === 'suv'
+        ? 'VUS / SUV'
+        : vehicleCategory === 'truck_van'
+        ? 'Camionnette / Van'
+        : vehicleCategory === 'auto'
+        ? 'Auto / Berline'
+        : (vehicleCategory || '');
+    if (catDisplay) lines.push(`Véhicule : ${catDisplay}`);
+    if (vehicleMake) lines.push(`Marque : ${vehicleMake}`);
+    if (vehicleModel) lines.push(`Modèle : ${vehicleModel}`);
+    if (vehicleYear) lines.push(`Année : ${vehicleYear}`);
+    if (!vehicleMake && !vehicleModel && vehicleMakeModel) {
+      lines.push(`Détails véhicule : ${vehicleMakeModel}`);
+    }
+  }
+
+  if (Array.isArray(itemizedLines) && itemizedLines.length > 0) {
+    lines.push('Prestations choisies :');
+    itemizedLines.forEach(line => {
+      const trimmed = String(line || '').trim();
+      if (!trimmed) return;
+      lines.push(trimmed.startsWith('•') ? trimmed : `• ${trimmed}`);
+    });
+  } else {
+    if (packageName) {
+      lines.push(`Forfait : ${packageName}`);
+    } else {
+      lines.push(`Service : ${servicesSummary || 'Nettoyage professionnel'}`);
+    }
+
+    if (extraServicesDetails.length > 0) {
+      lines.push('Prestations supplémentaires :');
+      extraServicesDetails.forEach(detail => lines.push(`• ${detail}`));
+    }
+  }
+
+  if (typeof minimumAdjustment === 'number' && minimumAdjustment > 0) {
+    if (typeof subtotal === 'number' && !isNaN(subtotal)) {
+      lines.push(`Sous-total services : ${formatCadAmount(subtotal)} $ CAD`);
+    }
+    lines.push(`Ajustement minimum de déplacement : +${formatCadAmount(minimumAdjustment)} $ CAD`);
+  }
+
+  if (typeof totalPrice === 'number' && !isNaN(totalPrice)) {
+    lines.push(`Prix total CAD : ${formatCadAmount(totalPrice)} $ CAD`);
+  }
+
+  if (durationLabel) {
+    lines.push(`Durée estimée : ${durationLabel}`);
+  }
+
+  lines.push(`Date : ${formattedDate}`);
+  lines.push(`Heure : ${timeDisplay}`);
+  lines.push(`Square Booking ID : ${bookingId}`);
+
+  if (notes && notes.trim()) {
+    lines.push(`Notes : ${notes.trim()}`);
+  }
+
+  if (photoCount > 0) {
+    lines.push(`Photos : ${photoCount}`);
+    if (galleryUrl) {
+      lines.push('Galerie photos sécurisée :');
+      lines.push(galleryUrl);
+    }
+  } else {
+    lines.push('Photos : aucune');
+  }
+
+  return lines.join('\n');
 }
 
 export class OwnerNotificationService {
@@ -87,23 +246,6 @@ export class OwnerNotificationService {
     }
   }
 
-  private formatFrenchDate(dateStr: string): string {
-    try {
-      const clean = (dateStr || '').trim().split('T')[0];
-      const [year, month, day] = clean.split('-').map(Number);
-      const months = [
-        'janvier', 'février', 'mars', 'avril', 'mai', 'juin',
-        'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'
-      ];
-      if (day && month && months[month - 1]) {
-        return `${day} ${months[month - 1]}`;
-      }
-    } catch {
-      // fallback
-    }
-    return dateStr;
-  }
-
   private maskPhone(phone: string): string {
     if (!phone || phone.length < 7) return '***';
     return `${phone.substring(0, 4)}***${phone.substring(phone.length - 2)}`;
@@ -119,25 +261,7 @@ export class OwnerNotificationService {
     reason?: string;
     sid?: string;
   }> {
-    const {
-      bookingId,
-      clientName,
-      clientPhone,
-      serviceAddress,
-      preferredDate,
-      preferredTimeSlot,
-      vehicleMakeModel,
-      vehicleMake,
-      vehicleModel,
-      vehicleYear,
-      vehicleCategory,
-      packageName,
-      extraServicesDetails = [],
-      servicesSummary,
-      totalPrice,
-      durationLabel,
-      photoCount = 0
-    } = params;
+    const { bookingId, photoCount = 0 } = params;
 
     // 1. Strict deduplication check
     if (this.notifiedBookingIds.has(bookingId)) {
@@ -157,50 +281,7 @@ export class OwnerNotificationService {
     const toOwnerNumber = process.env.OWNER_PHONE_NUMBER?.trim() || process.env.OWNER_NOTIFICATION_PHONE?.trim() || this.defaultOwnerNumber;
 
     // 3. Compose message body adhering to strict Quebec French standards
-    const formattedDate = this.formatFrenchDate(preferredDate);
-    const timeDisplay = preferredTimeSlot.includes('h') ? preferredTimeSlot : preferredTimeSlot.replace(':', 'h');
-
-    const lines: string[] = [
-      'NOUVEAU RENDEZ-VOUS MAXEXPERT360',
-      `Client : ${clientName || 'Client'}`,
-      `Téléphone : ${clientPhone || 'Non spécifié'}`,
-      `Adresse : ${serviceAddress || 'Drummondville'}`
-    ];
-
-    if (vehicleCategory || vehicleMake || vehicleModel || vehicleYear || vehicleMakeModel) {
-      const catDisplay = vehicleCategory === 'suv' ? 'VUS / SUV' : vehicleCategory === 'truck_van' ? 'Camionnette / Van' : vehicleCategory === 'auto' ? 'Auto / Berline' : (vehicleCategory || '');
-      if (catDisplay) lines.push(`Véhicule : ${catDisplay}`);
-      if (vehicleMake) lines.push(`Marque : ${vehicleMake}`);
-      if (vehicleModel) lines.push(`Modèle : ${vehicleModel}`);
-      if (vehicleYear) lines.push(`Année : ${vehicleYear}`);
-      if (!vehicleMake && !vehicleModel && vehicleMakeModel) {
-        lines.push(`Détails véhicule : ${vehicleMakeModel}`);
-      }
-    }
-
-    if (packageName) {
-      lines.push(`Forfait : ${packageName}`);
-    } else {
-      lines.push(`Service : ${servicesSummary || 'Nettoyage professionnel'}`);
-    }
-
-    if (extraServicesDetails.length > 0) {
-      lines.push(`Prestations supplémentaires :`);
-      extraServicesDetails.forEach(detail => lines.push(`• ${detail}`));
-    }
-
-    if (typeof totalPrice === 'number' && !isNaN(totalPrice)) {
-      lines.push(`Prix total CAD : ${totalPrice} $ CAD`);
-    }
-
-    if (durationLabel) {
-      lines.push(`Durée : ${durationLabel}`);
-    }
-
-    lines.push(`Date : ${formattedDate}`);
-    lines.push(`Heure : ${timeDisplay}`);
-    lines.push(`Square Booking ID : ${bookingId}`);
-
+    let galleryUrl: string | undefined;
     if (photoCount > 0) {
       const galleryToken = cloudStorageService.generateAccessToken(bookingId);
       const galleryBaseUrl = (
@@ -208,14 +289,10 @@ export class OwnerNotificationService {
         process.env.PUBLIC_BACKEND_URL ||
         'https://maxexpert360mobile-backend-928037073642.northamerica-northeast1.run.app'
       ).replace(/\/+$/, '');
-      lines.push(`Photos : ${photoCount}`);
-      lines.push(`Galerie photos sécurisée :`);
-      lines.push(`${galleryBaseUrl}/photos/${encodeURIComponent(bookingId)}?token=${encodeURIComponent(galleryToken)}`);
-    } else {
-      lines.push(`Photos : aucune`);
+      galleryUrl = `${galleryBaseUrl}/photos/${encodeURIComponent(bookingId)}?token=${encodeURIComponent(galleryToken)}`;
     }
 
-    const messageBody = lines.join('\n');
+    const messageBody = composeOwnerBookingSmsMessage(params, galleryUrl);
 
     // 4. Dispatch SMS via Twilio Messages API
     try {

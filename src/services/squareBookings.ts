@@ -1,8 +1,12 @@
 import { BookingCart, AutoBookingFormData, Language, CartItem } from '../types';
-import { DYNASTIE_INFO, EXTRA_SERVICES } from '../data/dynastieData';
-import { formatDurationLocalized } from '../utils/durationFormatter';
+import { DYNASTIE_INFO } from '../data/dynastieData';
 import { getApiUrl } from '../config/api';
-import { getLocalizedSlotLabel, validateBookingSchedule } from '../config/bookingSchedule';
+import {
+  getLocalizedSlotLabel,
+  validateBookingSchedule,
+  filterSlotsForDuration
+} from '../config/bookingSchedule';
+import { calculateDynamicDuration } from '../utils/calculatorEngine';
 import { getClientGooglePlacesSuggestions, getClientGooglePlaceDetails } from './googleMapsLoader';
 import { WINTER_MODE } from '../config/winterMode';
 
@@ -150,7 +154,8 @@ export function formatSquareSlotToQuebecTime(utcIsoString: string): { value: str
  */
 export function extractQuebecSlotsFromSquareAvailability(
   availabilities: Array<{ start_at: string }>,
-  dateStr?: string
+  dateStr?: string,
+  durationMinutes?: number
 ): FormattedSquareSlot[] {
   if (!Array.isArray(availabilities)) return [];
   const map = new Map<string, FormattedSquareSlot>();
@@ -171,8 +176,11 @@ export function extractQuebecSlotsFromSquareAvailability(
     }
   }
 
-  // Sort chronologically by 'HH:mm'
-  return Array.from(map.values()).sort((a, b) => a.value.localeCompare(b.value));
+  const sorted = Array.from(map.values()).sort((a, b) => a.value.localeCompare(b.value));
+  if (dateStr && typeof durationMinutes === 'number' && durationMinutes > 0) {
+    return filterSlotsForDuration(sorted, dateStr, durationMinutes);
+  }
+  return sorted;
 }
 
 /**
@@ -181,13 +189,14 @@ export function extractQuebecSlotsFromSquareAvailability(
 export async function checkSquareAvailability(
   date: string,
   serviceVariationIds?: string[],
-  lang: Language = 'fr'
+  lang: Language = 'fr',
+  durationMinutes?: number
 ) {
   try {
     const res = await fetchWithTimeout(getApiUrl('/api/square/availability'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ date, serviceVariationIds, language: lang })
+      body: JSON.stringify({ date, serviceVariationIds, durationMinutes, language: lang })
     }, 15000);
 
     const contentType = res.headers.get('content-type') || '';
@@ -251,6 +260,11 @@ export async function submitRealSquareBooking(
   clientRequestId?: string
 ): Promise<SquareApiBookingResult> {
   try {
+    const hasVehicleService =
+      !WINTER_MODE &&
+      Array.isArray(cart?.items) &&
+      cart.items.some(it => it.category === 'auto' || it.category === 'truck');
+
     const payload = {
       clientName: formData.clientName,
       clientPhone: formData.clientPhone,
@@ -262,11 +276,16 @@ export async function submitRealSquareBooking(
       postalCodeSource: formData.postalCodeSource,
       preferredDate: formData.preferredDate,
       preferredTimeSlot: formData.preferredTimeSlot,
-      vehicleMake: formData.vehicleMake,
-      vehicleModel: formData.vehicleModel,
-      vehicleYear: formData.vehicleYear,
-      vehicleCategory: formData.vehicleCategory,
-      vehicleMakeModel: formData.vehicleMakeModel,
+      ...(hasVehicleService
+        ? {
+            vehicleMake: formData.vehicleMake,
+            vehicleModel: formData.vehicleModel,
+            vehicleYear: formData.vehicleYear,
+            vehicleCategory: formData.vehicleCategory,
+            vehicleMakeModel: formData.vehicleMakeModel
+          }
+        : {}),
+      winterMode: WINTER_MODE,
       notes: formData.notes,
       bookingPhotos: formData.bookingPhotos,
       smsVerificationToken: formData.smsVerificationToken,
@@ -304,6 +323,11 @@ export async function submitRealSquareBooking(
   }
 }
 
+function formatSummaryCad(val: number): string {
+  const num = Math.round((Number(val) || 0) * 100) / 100;
+  return num % 1 === 0 ? String(num) : num.toFixed(2);
+}
+
 /**
  * Generates a clean human-readable and system-parseable Order Summary receipt
  */
@@ -336,22 +360,28 @@ export function generateOrderSummaryText(
   } else {
     cart.items.forEach((item, idx) => {
       const itemName = item.name[lang] || item.name.fr;
-      const detailStr = item.details?.[lang] ? ` (${item.details[lang]})` : '';
+      const detailVal = item.details?.[lang] || item.details?.fr;
+      const detailStr = detailVal && detailVal.toLowerCase() !== itemName.toLowerCase() ? ` (${detailVal})` : '';
       lines.push(`${idx + 1}. ${itemName}${detailStr}`);
-      lines.push(`   Quantité: ${item.quantity} × ${item.unitPrice} $ = ${item.totalPrice} $ CAD`);
+      lines.push(`   Quantité: ${item.quantity} × ${formatSummaryCad(item.unitPrice)} $ = ${formatSummaryCad(item.totalPrice)} $ CAD`);
     });
   }
 
   lines.push(`------------------------------`);
-  lines.push(`${isFr ? 'Sous-total' : isUa ? 'Підсумок' : 'Subtotal'}: ${cart.subtotal} $ CAD`);
+  lines.push(`${isFr ? 'Sous-total' : isUa ? 'Підсумок' : 'Subtotal'}: ${formatSummaryCad(cart.subtotal)} $ CAD`);
   
   if (cart.minimumAdjustment > 0) {
-    lines.push(`${isFr ? 'Ajustement minimum de déplacement' : 'Minimum service adjustment'}: +${cart.minimumAdjustment} $ CAD`);
+    lines.push(`${isFr ? 'Ajustement minimum de déplacement' : 'Minimum service adjustment'}: +${formatSummaryCad(cart.minimumAdjustment)} $ CAD`);
   }
   
-  lines.push(`${isFr ? 'Prix total estimé' : isUa ? 'РАЗОМ' : 'TOTAL ESTIMATE'}: ${cart.totalPrice} $ CAD`);
+  lines.push(`${isFr ? 'Prix total estimé' : isUa ? 'РАЗОМ' : 'TOTAL ESTIMATE'}: ${formatSummaryCad(cart.totalPrice)} $ CAD`);
   lines.push(`${isFr ? 'Durée totale estimée' : isUa ? 'Орієнтовний час' : 'Est. Duration'}: ${cart.estimatedDuration[lang] || cart.estimatedDuration.fr}`);
   lines.push(`${isFr ? 'Service' : 'Format'}: Mobile à domicile (Drummondville)`);
+
+  const includeVehicleFields =
+    !WINTER_MODE &&
+    Array.isArray(cart.items) &&
+    cart.items.some(it => it.category === 'auto' || it.category === 'truck');
 
   if (customerData) {
     lines.push(`------------------------------`);
@@ -364,7 +394,7 @@ export function generateOrderSummaryText(
       const slotStr = getLocalizedSlotLabel(customerData.preferredDate, customerData.preferredTimeSlot, lang);
       lines.push(`Date: ${customerData.preferredDate} (${slotStr})`);
     }
-    if (customerData.vehicleMakeModel) {
+    if (includeVehicleFields && customerData.vehicleMakeModel) {
       lines.push(`Objet: ${customerData.vehicleMakeModel}`);
     }
     if (customerData.notes) {
@@ -398,7 +428,11 @@ export function createSquareBookingApiPayload(
   const idempotencyKey = `MAX-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
   const summary = generateOrderSummaryText(cart, 'fr', customerData);
 
-  const durationMinutes = cart.durationMinutes || cart.durationMinutesRange?.max || (cart.totalPrice >= 200 ? 240 : cart.totalPrice < 100 ? 90 : 120);
+  const fallbackDuration = calculateDynamicDuration(cart.subtotal ?? cart.totalPrice ?? 0, cart.workerCount || 1).estimatedDurationMinutes;
+  const durationMinutes =
+    typeof cart.durationMinutes === 'number' && cart.durationMinutes > 0
+      ? Math.max(15, Math.round(cart.durationMinutes))
+      : Math.max(15, fallbackDuration);
 
   let startAt: string | undefined = undefined;
   if (customerData.preferredDate) {
@@ -453,12 +487,12 @@ export async function copySummaryToClipboard(text: string): Promise<boolean> {
 }
 
 /**
- * Creates default initial cart (SUV Interieur + Exterieur Complet)
+ * Creates default initial cart (SUV Interieur + Exterieur Complet, or Sofa 3 places in Winter Mode)
  */
 export function createDefaultCart(): BookingCart {
   if (WINTER_MODE) {
-    return {
-      items: [
+    return calculateCartSummary(
+      [
         {
           id: 'sofa_3',
           category: 'furniture',
@@ -477,23 +511,13 @@ export function createDefaultCart(): BookingCart {
           totalPrice: 130
         }
       ],
-      subtotal: 130,
-      travelFee: 0,
-      minimumAdjustment: 0,
-      totalPrice: 130,
-      durationMinutes: 135,
-      durationMinutesRange: { min: 90, max: 180 },
-      estimatedDuration: {
-        fr: formatDurationLocalized(90, 180, 'fr'),
-        ua: formatDurationLocalized(90, 180, 'ua'),
-        en: formatDurationLocalized(90, 180, 'en')
-      },
-      activeCategory: 'furniture'
-    };
+      'furniture',
+      1
+    );
   }
 
-  return {
-    items: [
+  return calculateCartSummary(
+    [
       {
         id: 'complet_suv',
         category: 'auto',
@@ -512,86 +536,45 @@ export function createDefaultCart(): BookingCart {
         totalPrice: 209
       }
     ],
-    subtotal: 209,
-    travelFee: 0,
-    minimumAdjustment: 0,
-    totalPrice: 209,
-    durationMinutes: 210,
-    durationMinutesRange: { min: 180, max: 240 },
-    estimatedDuration: {
-      fr: '3 h à 4 h',
-      ua: '3–4 год',
-      en: '3–4 hrs'
-    },
-    activeCategory: 'auto'
-  };
+    'auto',
+    1
+  );
 }
 
 /**
- * Recalculates cart totals, subtotal, and duration
+ * Recalculates unified cart totals, subtotal, carpet-only minimum, and dynamic duration ($50 CAD / man-hour).
  */
-export function calculateCartSummary(items: CartItem[], activeCategory?: 'auto' | 'furniture' | 'carpet' | 'mattress' | 'truck' | 'extra' | 'multi'): BookingCart {
-  const activeItems = items.filter(it => it.quantity > 0);
-  const rawSubtotal = activeItems.reduce((sum, it) => sum + (it.unitPrice * it.quantity), 0);
+export function calculateCartSummary(
+  items: CartItem[],
+  activeCategory?: 'auto' | 'furniture' | 'carpet' | 'mattress' | 'truck' | 'extra' | 'multi',
+  workerCount: number = 1
+): BookingCart {
+  const activeItems = items
+    .filter(it => it.quantity > 0)
+    .map(it => ({
+      ...it,
+      totalPrice: Math.round(it.unitPrice * it.quantity * 100) / 100
+    }));
+
+  const rawSubtotal = activeItems.reduce((sum, it) => sum + it.totalPrice, 0);
   const subtotal = Math.round(rawSubtotal * 100) / 100;
-  
-  // Mobile minimum for carpet/moquette-only bookings. Other categories keep their existing pricing.
-  const carpetOnly = activeCategory === 'carpet' || (activeItems.length > 0 && activeItems.every(it => it.category === 'carpet'));
+
+  // Mobile minimum ($80 CAD) applies strictly to carpet-only bookings (never duplicated and never triggered when other services exist)
+  const carpetOnly = activeItems.length > 0 && activeItems.every(it => it.category === 'carpet');
   const minimumAdjustment = carpetOnly && subtotal > 0 && subtotal < 80 ? Math.round((80 - subtotal) * 100) / 100 : 0;
   const totalPrice = Math.round((subtotal + minimumAdjustment) * 100) / 100;
 
-  let minMinutes = 120;
-  let maxMinutes = 180;
+  // Dynamic duration calculation strictly from selected service price without taxes
+  const dynamicDuration = calculateDynamicDuration(subtotal, workerCount);
+  const durationMinutes = dynamicDuration.estimatedDurationMinutes;
 
-  const autoPackage = activeItems.find(it => it.category === 'auto');
-  if (autoPackage) {
-    if (autoPackage.id.startsWith('express')) {
-      minMinutes = 90;
-      maxMinutes = 120;
-    } else if (autoPackage.id.startsWith('remise_a_neuf')) {
-      minMinutes = 240;
-      maxMinutes = 360;
-    } else {
-      minMinutes = 180;
-      maxMinutes = 240;
-    }
-
-    // Add minutes for extra services
-    const extraItems = activeItems.filter(it => it.category === 'extra');
-    const extraMinutes = extraItems.reduce((sum, it) => {
-      const extra = EXTRA_SERVICES.find(e => e.id === it.id);
-      const hours = extra?.durationHours ?? 1;
-      return sum + Math.round(hours * 60 * it.quantity);
-    }, 0);
-
-    minMinutes += extraMinutes;
-    maxMinutes += extraMinutes;
-  } else if (activeCategory === 'truck') {
-    minMinutes = 150;
-    maxMinutes = 240;
-  } else if (activeCategory === 'furniture') {
-    minMinutes = 90;
-    maxMinutes = 180;
-  } else if (activeCategory === 'carpet') {
-    minMinutes = 60;
-    maxMinutes = 150;
-  } else if (activeCategory === 'mattress') {
-    minMinutes = 60;
-    maxMinutes = 120;
-  } else if (totalPrice >= 250) {
-    minMinutes = 240;
-    maxMinutes = 360;
-  } else if (totalPrice >= 170) {
-    minMinutes = 180;
-    maxMinutes = 240;
-  } else if (totalPrice < 120 && totalPrice > 0) {
-    minMinutes = 60;
-    maxMinutes = 120;
-  }
-
-  const durFr = formatDurationLocalized(minMinutes, maxMinutes, 'fr');
-  const durUa = formatDurationLocalized(minMinutes, maxMinutes, 'ua');
-  const durEn = formatDurationLocalized(minMinutes, maxMinutes, 'en');
+  const uniqueCategories = new Set(activeItems.map(it => it.category));
+  const resolvedCategory =
+    activeItems.length === 0
+      ? activeCategory || (WINTER_MODE ? 'furniture' : 'auto')
+      : uniqueCategories.size > 1
+      ? 'multi'
+      : activeItems[0].category;
 
   return {
     items: activeItems,
@@ -599,14 +582,11 @@ export function calculateCartSummary(items: CartItem[], activeCategory?: 'auto' 
     travelFee: 0,
     minimumAdjustment,
     totalPrice,
-    durationMinutes: Math.round((minMinutes + maxMinutes) / 2),
-    durationMinutesRange: { min: minMinutes, max: maxMinutes },
-    estimatedDuration: {
-      fr: durFr,
-      ua: durUa,
-      en: durEn
-    },
-    activeCategory: activeCategory || (activeItems.length > 1 ? 'multi' : activeItems[0]?.category || (WINTER_MODE ? 'furniture' : 'auto'))
+    durationMinutes,
+    durationMinutesRange: { min: durationMinutes, max: durationMinutes },
+    workerCount: dynamicDuration.workerCount,
+    estimatedDuration: dynamicDuration.formatted,
+    activeCategory: resolvedCategory
   };
 }
 

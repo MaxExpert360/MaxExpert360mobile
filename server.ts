@@ -14,6 +14,8 @@ import { validateBookingSchedule } from './server/bookingSchedule';
 import { geminiChatService } from './server/geminiChatService';
 import { cloudStorageService } from './server/cloudStorage';
 import { ownerNotificationService } from './server/ownerNotificationService';
+import { adminSettingsService } from './server/adminSettings';
+import { WINTER_MODE } from './src/config/winterMode';
 
 dotenv.config();
 
@@ -93,6 +95,16 @@ async function startServer() {
       status: 'ok', 
       service: 'MaxExpert360 Mobile API',
       timestamp: new Date().toISOString()
+    });
+  });
+
+  // 1a. Public non-sensitive booking configuration (workerCount for client-side duration sync)
+  app.get('/api/booking-config', (req, res) => {
+    res.json({
+      success: true,
+      workerCount: adminSettingsService.getWorkerCount(),
+      hourlyRateCad: 50,
+      winterMode: WINTER_MODE
     });
   });
 
@@ -356,6 +368,32 @@ async function startServer() {
       return res.json({ success: true, valid: true });
     }
     return res.status(401).json({ success: false, valid: false, error: 'Clé administrateur invalide.' });
+  });
+
+  // Internal Admin Settings (worker count for duration = total / 50 CAD / workerCount)
+  app.get('/api/admin/settings', verifyAdminAuth, (req, res) => {
+    res.json({
+      success: true,
+      settings: adminSettingsService.getSettings(),
+      hourlyRateCad: 50,
+      winterMode: WINTER_MODE
+    });
+  });
+
+  app.put('/api/admin/settings', verifyAdminAuth, (req, res) => {
+    const rawWorkerCount = req.body?.workerCount;
+    const numWorkerCount = Number(rawWorkerCount);
+    if (!Number.isFinite(numWorkerCount) || numWorkerCount < 1 || numWorkerCount > 10) {
+      return res.status(400).json({
+        success: false,
+        error: 'Le nombre de techniciens doit être compris entre 1 et 10.'
+      });
+    }
+    const updated = adminSettingsService.updateWorkerCount(numWorkerCount);
+    res.json({
+      success: true,
+      settings: updated
+    });
   });
 
   // Get all reviews for admin (pending, approved, rejected)
@@ -817,7 +855,7 @@ async function startServer() {
   app.post('/api/square/availability', async (req, res) => {
     const lang = parseLang(req.body?.language);
     try {
-      const { date, serviceVariationIds } = req.body || {};
+      const { date, serviceVariationIds, durationMinutes } = req.body || {};
       if (!date || typeof date !== 'string') {
         const msg =
           lang === 'en'
@@ -836,6 +874,7 @@ async function startServer() {
         date,
         locationId,
         serviceVariationIds: Array.isArray(serviceVariationIds) ? serviceVariationIds : [],
+        durationMinutes: typeof durationMinutes === 'number' && durationMinutes > 0 ? durationMinutes : undefined,
         lang
       });
 
@@ -1276,7 +1315,10 @@ async function startServer() {
           }
         }
 
-        // Save complete booking metadata to GCS so it survives Cloud Run restarts and redeployments
+        // Save complete booking metadata to GCS (strictly omit vehicle metadata in WINTER_MODE or residential bookings)
+        const cartItemsForMeta = Array.isArray(req.body?.cart?.items) ? req.body.cart.items : [];
+        const hasVehicleInMeta = !WINTER_MODE && cartItemsForMeta.some((it: any) => it?.category === 'auto' || it?.category === 'truck');
+
         await cloudStorageService.saveBookingMetadata(result.bookingId, {
           bookingId: result.bookingId,
           status: result.status,
@@ -1288,13 +1330,17 @@ async function startServer() {
           postalCode: req.body?.postalCode || req.body?.confirmedPostalCode,
           preferredDate: req.body?.preferredDate,
           preferredTimeSlot: req.body?.preferredTimeSlot,
-          vehicleMake: req.body?.vehicleMake,
-          vehicleModel: req.body?.vehicleModel,
-          vehicleYear: req.body?.vehicleYear,
-          vehicleCategory: req.body?.vehicleCategory,
+          ...(hasVehicleInMeta
+            ? {
+                vehicleMake: req.body?.vehicleMake,
+                vehicleModel: req.body?.vehicleModel,
+                vehicleYear: req.body?.vehicleYear,
+                vehicleCategory: req.body?.vehicleCategory
+              }
+            : {}),
           totalPrice: result.totalPrice,
           photoCount: durablePhotoRefs.length,
-          cartItems: req.body?.cart?.items || []
+          cartItems: cartItemsForMeta
         }).catch(e => console.warn('[SquareBooking] GCS metadata save warning:', e.message));
       }
 
@@ -1597,7 +1643,13 @@ async function startServer() {
     const clientPhone = gcsMeta?.clientPhone || found?.customer?.phone || '';
     const bookingDate = gcsMeta?.preferredDate || found?.booking?.date || '';
     const services = gcsMeta?.cartItems?.map((it: any) => typeof it.name === 'object' ? (it.name.fr || it.name.en) : it.name).join(', ') || found?.booking?.servicesSummary || '';
-    const vehicleInfo = [gcsMeta?.vehicleMake, gcsMeta?.vehicleModel, gcsMeta?.vehicleYear].filter(Boolean).join(' ') || '';
+    const hasVehicleInGalleryMeta = !WINTER_MODE && (
+      !Array.isArray(gcsMeta?.cartItems) ||
+      gcsMeta.cartItems.some((it: any) => it?.category === 'auto' || it?.category === 'truck')
+    );
+    const vehicleInfo = hasVehicleInGalleryMeta
+      ? [gcsMeta?.vehicleMake, gcsMeta?.vehicleModel, gcsMeta?.vehicleYear].filter(Boolean).join(' ') || ''
+      : '';
 
     const photoCardsHtml = photos.length > 0
       ? photos.map((p, idx) => {

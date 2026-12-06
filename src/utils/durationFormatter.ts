@@ -31,6 +31,9 @@
 
 export function formatSingleDuration(minutes: number, lang: 'fr' | 'ua' | 'en' = 'fr'): string {
   const totalM = Math.max(0, Math.round(minutes));
+  if (totalM === 0) {
+    return lang === 'ua' ? '0 хв' : '0 min';
+  }
   const h = Math.floor(totalM / 60);
   const m = totalM % 60;
 

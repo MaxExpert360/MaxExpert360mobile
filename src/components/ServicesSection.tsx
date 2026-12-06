@@ -12,18 +12,37 @@ import { Language } from '../types';
 import autoDetailingService from '../assets/images/auto_detailing_service_1789747720987.jpg';
 import sofaCleaningService from '../assets/images/sofa_cleaning_service_1789747685197.jpg';
 import carpetCleaningService from '../assets/images/carpet_cleaning_service_1789747708901.jpg';
+import stairsCleaningService from '../assets/images/stairs_cleaning_service_1796530177904.jpg';
 import { WINTER_MODE } from '../config/winterMode';
 
 interface ServicesSectionProps {
   currentLang: Language;
-  onSelectCategory: (category: 'auto' | 'furniture' | 'carpet' | 'mattress') => void;
+  onSelectCategory: (category: 'auto' | 'furniture' | 'carpet' | 'stairs' | 'mattress') => void;
+}
+
+interface ServiceCardItem {
+  id: string;
+  title: string;
+  description: string;
+  category: 'auto' | 'furniture' | 'carpet' | 'stairs' | 'mattress';
+  icon: React.ComponentType<{ className?: string }>;
+  image: string;
+  tag: string;
+  buttonLabel?: string;
 }
 
 export const ServicesSection: React.FC<ServicesSectionProps> = ({
   currentLang,
   onSelectCategory
 }) => {
-  const t = {
+  const t: {
+    eyebrow: string;
+    titleNos: string;
+    titleServices: string;
+    subtitle: string;
+    btnTarifs: string;
+    cards: ServiceCardItem[];
+  } = {
     fr: {
       eyebrow: 'SERVICE MOBILE DE NETTOYAGE',
       titleNos: 'NOS',
@@ -66,6 +85,16 @@ export const ServicesSection: React.FC<ServicesSectionProps> = ({
           icon: Sparkles,
           image: '/assets/aistudio/1FFD3CBD-A7EE-4C6A-8AA5-C45FD8DD6849_aa4d03e0.PNG',
           tag: 'Literie & Matelas'
+        },
+        {
+          id: 'stairs',
+          title: 'NETTOYAGE D’ESCALIERS',
+          description: 'Nettoyage professionnel en profondeur des escaliers recouverts de tapis pour éliminer les taches, les odeurs et les saletés.',
+          category: 'stairs' as const,
+          icon: Layers,
+          image: stairsCleaningService,
+          tag: 'TAPIS & ESCALIERS',
+          buttonLabel: 'VOIR LES TARIFS'
         }
       ]
     },
@@ -111,6 +140,16 @@ export const ServicesSection: React.FC<ServicesSectionProps> = ({
           icon: Sparkles,
           image: '/assets/aistudio/1FFD3CBD-A7EE-4C6A-8AA5-C45FD8DD6849_aa4d03e0.PNG',
           tag: 'Матраци та текстиль'
+        },
+        {
+          id: 'stairs',
+          title: 'ХІМЧИСТКА СХОДІВ',
+          description: 'Професійне глибоке чищення сходів із килимовим покриттям для видалення плям, запахів і забруднень.',
+          category: 'stairs' as const,
+          icon: Layers,
+          image: stairsCleaningService,
+          tag: 'КИЛИМИ ТА СХОДИ',
+          buttonLabel: 'ПЕРЕГЛЯНУТИ ТАРИФИ'
         }
       ]
     },
@@ -156,6 +195,16 @@ export const ServicesSection: React.FC<ServicesSectionProps> = ({
           icon: Sparkles,
           image: '/assets/aistudio/1FFD3CBD-A7EE-4C6A-8AA5-C45FD8DD6849_aa4d03e0.PNG',
           tag: 'Beds & Mattresses'
+        },
+        {
+          id: 'stairs',
+          title: 'STAIR CLEANING',
+          description: 'Professional deep cleaning of carpeted stairs to remove stains, odors and dirt.',
+          category: 'stairs' as const,
+          icon: Layers,
+          image: stairsCleaningService,
+          tag: 'CARPETS & STAIRS',
+          buttonLabel: 'VIEW PRICES'
         }
       ]
     }
@@ -180,7 +229,7 @@ export const ServicesSection: React.FC<ServicesSectionProps> = ({
         </div>
 
         {/* Service Cards Grid */}
-        <div className={`grid grid-cols-1 sm:grid-cols-2 ${WINTER_MODE ? 'lg:grid-cols-3' : 'lg:grid-cols-4'} gap-4 sm:gap-5 items-stretch`}>
+        <div className={`grid grid-cols-1 sm:grid-cols-2 ${WINTER_MODE ? 'lg:grid-cols-4' : 'lg:grid-cols-5'} gap-4 sm:gap-5 items-stretch`}>
           {(WINTER_MODE ? t.cards.filter((card) => card.id !== 'auto') : t.cards).map((card) => {
             const Icon = card.icon;
 
@@ -194,6 +243,7 @@ export const ServicesSection: React.FC<ServicesSectionProps> = ({
                   <img
                     src={card.image}
                     alt={card.title}
+                    referrerPolicy="no-referrer"
                     className="w-full h-full object-cover object-center group-hover:scale-105 transition-transform duration-500"
                     loading="lazy"
                   />
@@ -216,7 +266,10 @@ export const ServicesSection: React.FC<ServicesSectionProps> = ({
                     <h3 className="font-heading font-black text-base sm:text-lg text-[#0D2818] uppercase tracking-tight group-hover:text-[#16A34A] transition-colors">
                       {card.title}
                     </h3>
-                    <p className="text-xs sm:text-sm text-[#3E6552] leading-relaxed line-clamp-2">
+                    <p
+                      title={card.description}
+                      className="text-xs sm:text-sm text-[#3E6552] leading-relaxed line-clamp-2"
+                    >
                       {card.description}
                     </p>
                   </div>
@@ -227,7 +280,7 @@ export const ServicesSection: React.FC<ServicesSectionProps> = ({
                     onClick={() => onSelectCategory(card.category)}
                     className="w-full py-2.5 px-3.5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] active:scale-95 text-white font-black text-xs uppercase tracking-wider shadow-xs hover:shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer border border-[#16A34A]"
                   >
-                    <span>{t.btnTarifs}</span>
+                    <span>{card.buttonLabel || t.btnTarifs}</span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 </div>

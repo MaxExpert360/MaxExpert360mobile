@@ -206,6 +206,7 @@ export interface BookingCart {
     min: number;
     max: number;
   };
+  workerCount?: number;
   estimatedDuration: {
     fr: string;
     ua: string;
@@ -223,6 +224,7 @@ export interface AutoCalculatorState {
   carpetInputMode?: 'manual' | 'dimensions';
   carpetUnit?: 'in' | 'ft' | 'cm' | 'm';
   carpetDetailsSummary?: string;
+  selectedAutoPackageId?: string | null;
   selectedExtras: string[];
   extraQuantities?: Record<string, number>;
   serviceLocation: 'mobile' | 'workshop';

@@ -18,9 +18,10 @@ import { WINTER_MODE } from '../config/winterMode';
 
 interface FooterProps {
   currentLang: Language;
+  onOpenCookieSettings?: () => void;
 }
 
-export const Footer: React.FC<FooterProps> = ({ currentLang }) => {
+export const Footer: React.FC<FooterProps> = ({ currentLang, onOpenCookieSettings }) => {
   const scrollToTop = () => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -193,9 +194,24 @@ export const Footer: React.FC<FooterProps> = ({ currentLang }) => {
 
         {/* Bottom micro copyright line */}
         <div className="pt-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-[#78A18B]">
-          <p>
-            © {new Date().getFullYear()} MaxExpert360mobile. {t.rights}
-          </p>
+          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-3">
+            <p>
+              © {new Date().getFullYear()} MaxExpert360mobile. {t.rights}
+            </p>
+            {onOpenCookieSettings && (
+              <button
+                type="button"
+                onClick={onOpenCookieSettings}
+                className="text-[#86EFAC]/80 hover:text-[#86EFAC] underline underline-offset-2 transition-colors cursor-pointer"
+              >
+                {currentLang === 'fr'
+                  ? 'Préférences cookies'
+                  : currentLang === 'ua'
+                  ? 'Налаштування cookies'
+                  : 'Cookie preferences'}
+              </button>
+            )}
+          </div>
           <button
             type="button"
             onClick={scrollToTop}

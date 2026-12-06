@@ -10,10 +10,12 @@ import {
   RefreshCw,
   Clock,
   Star,
-  KeyRound
+  KeyRound,
+  Users
 } from 'lucide-react';
 import { CustomerReview } from '../types';
 import { getApiUrl } from '../config/api';
+import { setCachedWorkerCount } from '../config/bookingConfig';
 
 interface ReviewModerationModalProps {
   isOpen: boolean;
@@ -37,6 +39,10 @@ export const ReviewModerationModal: React.FC<ReviewModerationModalProps> = ({
   const [actionError, setActionError] = useState('');
   const [actionSuccess, setActionSuccess] = useState('');
 
+  // Internal Admin Booking Settings (worker count for duration = total / 50 CAD / workers)
+  const [adminWorkerCount, setAdminWorkerCount] = useState<number>(1);
+  const [isSavingSettings, setIsSavingSettings] = useState(false);
+
   if (!isOpen) return null;
 
   // Handle Admin Key verification via secure backend endpoint
@@ -59,6 +65,7 @@ export const ReviewModerationModal: React.FC<ReviewModerationModalProps> = ({
       if (res.ok) {
         setIsAuthenticated(true);
         loadAdminReviews(adminKey.trim());
+        loadAdminSettings(adminKey.trim());
       } else {
         const data = await res.json().catch(() => ({}));
         setAuthError(data.error || 'Clé administrateur incorrecte ou non autorisée.');
@@ -67,6 +74,58 @@ export const ReviewModerationModal: React.FC<ReviewModerationModalProps> = ({
       setAuthError('Erreur de connexion avec le serveur.');
     } finally {
       setIsVerifying(false);
+    }
+  };
+
+  // Load internal administrative booking settings
+  const loadAdminSettings = async (key: string) => {
+    try {
+      const res = await fetch(getApiUrl('/api/admin/settings'), {
+        headers: { 'x-admin-key': key }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && typeof data.settings?.workerCount === 'number') {
+          setAdminWorkerCount(data.settings.workerCount);
+          setCachedWorkerCount(data.settings.workerCount);
+        }
+      }
+    } catch {
+      // ignore non-critical load error
+    }
+  };
+
+  // Save internal workerCount setting
+  const handleSaveWorkerCount = async (nextCount: number) => {
+    const clean = Math.max(1, Math.min(10, Math.floor(nextCount)));
+    setAdminWorkerCount(clean);
+    setIsSavingSettings(true);
+    setActionError('');
+    setActionSuccess('');
+    try {
+      const res = await fetch(getApiUrl('/api/admin/settings'), {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-admin-key': adminKey.trim()
+        },
+        body: JSON.stringify({ workerCount: clean })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        const savedCount = data.settings?.workerCount ?? clean;
+        setAdminWorkerCount(savedCount);
+        setCachedWorkerCount(savedCount);
+        window.dispatchEvent(new Event('booking_config_updated'));
+        setActionSuccess(`Nombre de techniciens enregistré : ${savedCount} (durée synchronisée avec Square).`);
+        setTimeout(() => setActionSuccess(''), 3500);
+      } else {
+        setActionError(data.error || 'Impossible d’enregistrer les paramètres internes.');
+      }
+    } catch {
+      setActionError('Erreur réseau lors de l’enregistrement des paramètres.');
+    } finally {
+      setIsSavingSettings(false);
     }
   };
 
@@ -292,6 +351,37 @@ export const ReviewModerationModal: React.FC<ReviewModerationModalProps> = ({
                   <span>{actionSuccess}</span>
                 </div>
               )}
+
+              {/* Internal Administrative Worker Settings */}
+              <div className="p-4 rounded-2xl bg-[#F4FAF6] border border-[#D5EAD9] flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#0D2818]">
+                    <Users className="w-4 h-4 text-[#16A34A]" />
+                    <span>Paramètre interne · Nombre de travailleurs (Square)</span>
+                  </div>
+                  <p className="text-[11px] text-[#4F7A64]">
+                    Durée calculée automatiquement : Total services ÷ 50 $ CAD ÷ {adminWorkerCount} travailleur(s)
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {[1, 2, 3, 4].map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      disabled={isSavingSettings}
+                      onClick={() => handleSaveWorkerCount(cnt)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-50 ${
+                        adminWorkerCount === cnt
+                          ? 'bg-[#16A34A] text-white shadow-xs'
+                          : 'bg-white border border-[#D5EAD9] text-[#3E6552] hover:border-[#16A34A]'
+                      }`}
+                    >
+                      {cnt}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               {/* Tabs & Refresh */}
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#EAF5ED]">

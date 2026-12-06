@@ -24,8 +24,7 @@ import {
   Language, 
   VehicleCategory,
   BookingCart,
-  CartItem,
-  ExtraDetailingService
+  CartItem
 } from '../types';
 import { 
   DETAILING_PACKAGES, 
@@ -38,13 +37,15 @@ import {
 } from '../data/dynastieData';
 import { calculateCartSummary, openOfficialSquareBooking } from '../services/squareBookings';
 import { formatDurationLocalized, formatSingleDuration } from '../utils/durationFormatter';
-import { calculateUnifiedBookingTotal, formatCompactCad } from '../utils/calculatorEngine';
+import { calculateUnifiedBookingTotal, calculateDynamicDuration, formatCompactCad } from '../utils/calculatorEngine';
+import { getDayMaxDurationMinutes } from '../config/bookingSchedule';
 import { 
   AUTO_LAUNCH_PROMO, 
   isAutoPromoActive, 
   calculateServicePrice 
 } from '../config/promotions';
 import { WINTER_MODE } from '../config/winterMode';
+import { fetchBookingConfig, getCachedWorkerCount } from '../config/bookingConfig';
 import {
   CarpetMeasurementUnit,
   CarpetInputMode,
@@ -64,8 +65,8 @@ interface CostCalculatorProps {
   onOpenBookingWithDetails?: (state: AutoCalculatorState, estimatedPrice: number) => void;
   onOpenBookingWithCart?: (cart: BookingCart, state: AutoCalculatorState) => void;
   onCartChange?: (cart: BookingCart, state?: AutoCalculatorState) => void;
-  activeCategoryTab?: 'auto' | 'furniture' | 'carpet' | 'mattress' | 'truck';
-  onCategoryTabChange?: (tab: 'auto' | 'furniture' | 'carpet' | 'mattress' | 'truck') => void;
+  activeCategoryTab?: 'auto' | 'furniture' | 'carpet' | 'stairs' | 'mattress' | 'truck';
+  onCategoryTabChange?: (tab: 'auto' | 'furniture' | 'carpet' | 'stairs' | 'mattress' | 'truck') => void;
   calcState?: AutoCalculatorState;
   onCalcStateChange?: React.Dispatch<React.SetStateAction<AutoCalculatorState>> | ((updater: (prev: AutoCalculatorState) => AutoCalculatorState) => void) | ((state: AutoCalculatorState) => void);
 }
@@ -114,13 +115,13 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
   calcState: propCalcState,
   onCalcStateChange
 }) => {
-  const [internalActiveTab, setInternalActiveTab] = useState<'auto' | 'furniture' | 'carpet' | 'mattress' | 'truck'>(
+  const [internalActiveTab, setInternalActiveTab] = useState<'auto' | 'furniture' | 'carpet' | 'stairs' | 'mattress' | 'truck'>(
     WINTER_MODE ? 'furniture' : 'auto'
   );
   const rawActiveTab = activeCategoryTab || internalActiveTab;
   const activeTab = WINTER_MODE && rawActiveTab === 'auto' ? 'furniture' : rawActiveTab;
   
-  const handleTabSelect = (tab: 'auto' | 'furniture' | 'carpet' | 'mattress' | 'truck') => {
+  const handleTabSelect = (tab: 'auto' | 'furniture' | 'carpet' | 'stairs' | 'mattress' | 'truck') => {
     const safeTab = WINTER_MODE && tab === 'auto' ? 'furniture' : tab;
     setInternalActiveTab(safeTab);
     if (onCategoryTabChange) {
@@ -149,21 +150,36 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
     }
   };
 
-  // Residential state
-  const [selectedFurniture, setSelectedFurniture] = useState<{ [id: string]: number }>({
-    'sofa_3': 1
-  });
+  // Auto package selection state (only used when !WINTER_MODE)
+  const [selectedAutoPackageId, setSelectedAutoPackageId] = useState<string | null>(null);
+
+  // Unified residential & commercial category states (all start empty and persist across tab switches)
+  const [selectedFurniture, setSelectedFurniture] = useState<{ [id: string]: number }>({});
   const [carpetInputMode, setCarpetInputMode] = useState<CarpetInputMode>('manual');
-  const [carpetManualAreaInput, setCarpetManualAreaInput] = useState<string>('200');
+  const [carpetManualAreaInput, setCarpetManualAreaInput] = useState<string>('0');
   const [carpetUnit, setCarpetUnit] = useState<CarpetMeasurementUnit>('in');
   const [carpetRooms, setCarpetRooms] = useState<CarpetRoomEntry[]>([
     { id: 'room_1', name: '', lengthInput: '', widthInput: '' }
   ]);
   const [carpetStairsInput, setCarpetStairsInput] = useState<string>('0');
-  const [selectedMattress, setSelectedMattress] = useState<{ [id: string]: number }>({
-    'queen': 1
-  });
-  const [selectedTruckId, setSelectedTruckId] = useState<string>('truck_sleeper');
+  const [selectedMattress, setSelectedMattress] = useState<{ [id: string]: number }>({});
+  const [selectedTrucks, setSelectedTrucks] = useState<{ [id: string]: number }>({});
+  const [workerCount, setWorkerCount] = useState<number>(() => getCachedWorkerCount());
+
+  React.useEffect(() => {
+    let active = true;
+    const syncConfig = () => {
+      fetchBookingConfig(true).then(cfg => {
+        if (active) setWorkerCount(cfg.workerCount);
+      });
+    };
+    syncConfig();
+    window.addEventListener('booking_config_updated', syncConfig);
+    return () => {
+      active = false;
+      window.removeEventListener('booking_config_updated', syncConfig);
+    };
+  }, []);
 
   const stairsParsed = useMemo(() => parseStairsInput(carpetStairsInput), [carpetStairsInput]);
   const carpetStairsCount = stairsParsed.count;
@@ -220,6 +236,7 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       tabAuto: '🚗 Auto',
       tabFurniture: '🛋️ Sofa',
       tabCarpet: '🟫 Tapis',
+      tabStairs: '🪜 Escaliers',
       tabMattress: '🛏️ Matelas',
       tabTruck: '🚛 Camion',
       step1Auto: '1. Catégorie de véhicule',
@@ -260,17 +277,26 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       btnQuote: 'Obtenir une soumission',
       btnModify: 'Modifier ma sélection',
       minNotice: 'Déplacement local inclus à Drummondville • Sans acompte',
-      disclaimer: 'Paiement sans surprise après l\'inspection de votre satisfaction. Produits 100% écologiques.'
+      disclaimer: 'Paiement sans surprise après l\'inspection de votre satisfaction. Produits 100% écologiques.',
+      cartItemsLabel: 'Prestations sélectionnées',
+      emptyCartTitle: 'Aucune prestation sélectionnée',
+      emptyCartHint: 'Ajoutez des services depuis n’importe quel onglet à gauche : vos choix restent cumulés.',
+      subtotalLabel: 'Sous-total des prestations :',
+      workersLabel: 'Équipe :',
+      worker1: '1 technicien',
+      worker2: '2 techniciens',
+      removeItem: 'Retirer'
     },
     ua: {
       eyebrow: 'Повна Прозорість та Швидкий Розрахунок',
       title: 'Онлайн-Калькулятор Вартості',
       subtitle: WINTER_MODE
-        ? 'Оберіть потрібну послугу (Sofa, Tapis, Matelas чи Camion) для миттєвого розрахунку вартості.'
-        : 'Оберіть потрібну послугу (Auto, Sofa, Tapis, Matelas чи Camion) для миттєвого розрахунку вартості.',
+        ? 'Оберіть потрібні послуги у різних вкладках (Sofa, Tapis, Escaliers, Matelas, Camion) — усі вони сумуються в єдиний кошик.'
+        : 'Оберіть потрібні послуги у різних вкладках (Auto, Sofa, Tapis, Escaliers, Matelas, Camion) — усі вони сумуються в єдиний кошик.',
       tabAuto: '🚗 Auto',
       tabFurniture: '🛋️ Sofa',
       tabCarpet: '🟫 Tapis',
+      tabStairs: '🪜 Сходи',
       tabMattress: '🛏️ Matelas',
       tabTruck: '🚛 Camion',
       step1Auto: '1. Категорія автомобіля',
@@ -301,8 +327,8 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       carpetErrInvalid: 'Введіть коректне число (напр. 187.5 або 187,5).',
       stairsLabel: 'Килимові сходинки (6,00 $ за сходинку - сходинки та підсходинки) :',
       summaryTitle: 'Ваш Розрахунок Вартості',
-      selectedPackageLabel: 'Обраний пакет',
-      packagePriceLabel: 'Вартість пакета',
+      selectedPackageLabel: 'Обрані позиції',
+      packagePriceLabel: 'Вартість',
       selectedOptionsLabel: 'Обрані опції',
       noOptionsLabel: 'Опції не обрано',
       totalEstimated: 'Разом до сплати :',
@@ -311,17 +337,26 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       btnQuote: 'Отримати кошторис',
       btnModify: 'Змінити вибір',
       minNotice: 'Виїзд по Драммондвілю включено • Без передплати та прихованих доплат',
-      disclaimer: 'Оплата після перевірки результату. 100% екологічні та безпечні засоби.'
+      disclaimer: 'Оплата після перевірки результату. 100% екологічні та безпечні засоби.',
+      cartItemsLabel: 'Обрані послуги',
+      emptyCartTitle: 'Послуги ще не обрані',
+      emptyCartHint: 'Додавайте послуги з будь-яких вкладок ліворуч — при перемиканні вони зберігаються у спільному кошику.',
+      subtotalLabel: 'Підсумок послуг :',
+      workersLabel: 'Команда :',
+      worker1: '1 технік',
+      worker2: '2 техніки',
+      removeItem: 'Видалити'
     },
     en: {
       eyebrow: 'Total Transparency & Upfront Pricing',
       title: 'Online Instant Quote Calculator',
       subtitle: WINTER_MODE
-        ? 'Select what you need cleaned (Sofa, Tapis, Mattress or Truck) for an instant detailed estimate.'
-        : 'Select what you need cleaned (Auto, Sofa, Tapis, Mattress or Truck) for an instant detailed estimate.',
+        ? 'Select services across any tabs (Sofa, Carpet, Stairs, Mattress, Truck) — everything adds into one shared cart.'
+        : 'Select services across any tabs (Auto, Sofa, Carpet, Stairs, Mattress, Truck) — everything adds into one shared cart.',
       tabAuto: '🚗 Auto',
       tabFurniture: '🛋️ Sofa',
       tabCarpet: '🟫 Tapis',
+      tabStairs: '🪜 Stairs',
       tabMattress: '🛏️ Mattress',
       tabTruck: '🚛 Truck',
       step1Auto: '1. Vehicle Category',
@@ -352,8 +387,8 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       carpetErrInvalid: 'Please enter a valid number (e.g. 187.5 or 187,5).',
       stairsLabel: 'Carpeted stairs ($6.00 / step - steps and risers) :',
       summaryTitle: 'Your Instant Estimate',
-      selectedPackageLabel: 'Selected Package',
-      packagePriceLabel: 'Package Price',
+      selectedPackageLabel: 'Selected Services',
+      packagePriceLabel: 'Price',
       selectedOptionsLabel: 'Selected Options',
       noOptionsLabel: 'No options selected',
       totalEstimated: 'Estimated Total :',
@@ -362,241 +397,227 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       btnQuote: 'Get an Instant Quote',
       btnModify: 'Modify Selection',
       minNotice: 'Local travel included in Drummondville • No deposit required',
-      disclaimer: 'Payment upon satisfaction inspection. 100% eco-friendly and pet-safe products.'
+      disclaimer: 'Payment upon satisfaction inspection. 100% eco-friendly and pet-safe products.',
+      cartItemsLabel: 'Selected services',
+      emptyCartTitle: 'No services selected yet',
+      emptyCartHint: 'Add services from any tab on the left: all choices remain in your unified cart.',
+      subtotalLabel: 'Services subtotal :',
+      workersLabel: 'Crew :',
+      worker1: '1 technician',
+      worker2: '2 technicians',
+      removeItem: 'Remove'
     }
   }[currentLang];
 
-  // Calculations
-  const calculation = useMemo(() => {
-    let mainName = '';
-    let basePrice = 0;
-    let duration = '2 - 3 h';
-    let extrasSum = 0;
+  const getTruckUnitPrice = (truckId: string): number => {
+    if (truckId === 'camion_couchette' || truckId === 'truck_sleeper') return 220;
+    if (truckId === 'camion_jour' || truckId === 'truck_daycab') return 140;
+    return 180;
+  };
 
-    let selectedExtrasList: ExtraDetailingService[] = [];
-
-    if (activeTab === 'auto') {
-      const autoData = calculateAutoTotal(
-        calcState.vehicleCategory,
-        calcState.packageId,
-        calcState.selectedExtras,
-        calcState.extraQuantities || {}
-      );
-      mainName = autoData.selectedPkg.title[currentLang];
-      basePrice = autoData.basePrice;
-      duration = autoData.duration[currentLang];
-      extrasSum = autoData.extrasSum;
-      selectedExtrasList = autoData.extrasList;
-    } else if (activeTab === 'furniture') {
-      mainName = currentLang === 'fr' ? 'Nettoyage Meubles Rembourrés' : currentLang === 'ua' ? 'Хімчистка мʼяких меблів' : 'Upholstered Furniture Cleaning';
-      basePrice = Object.entries(selectedFurniture).reduce((sum, [id, qty]) => {
-        const item = FURNITURE_SERVICES.find(f => f.id === id);
-        const quantity = Number(qty) || 0;
-        return sum + (item ? item.price * quantity : 0);
-      }, 0);
-      duration = currentLang === 'fr' ? '1 h 30 min à 3 h' : '1.5 - 3 h';
-    } else if (activeTab === 'carpet') {
-      mainName = currentLang === 'fr' ? 'Nettoyage Tapis & Escaliers' : currentLang === 'ua' ? 'Хімчистка килимів та сходів' : 'Carpet & Stairs Deep Extraction';
-      basePrice = carpetQuote.subtotalBeforeMinimum;
-      duration = currentLang === 'fr' ? '1 h à 2 h 30 min' : '1 - 2.5 h';
-    } else if (activeTab === 'mattress') {
-      mainName = currentLang === 'fr' ? 'Désinfection & Nettoyage Matelas' : currentLang === 'ua' ? 'Хімчистка та дезінфекція матраців' : 'Mattress Deep Sanitization';
-      basePrice = Object.entries(selectedMattress).reduce((sum, [id, qty]) => {
-        const item = MATTRESS_SERVICES.find(m => m.id === id);
-        const quantity = Number(qty) || 0;
-        return sum + (item ? item.price * quantity : 0);
-      }, 0);
-      duration = currentLang === 'fr' ? '1 h à 2 h' : '1 - 2 h';
-    } else if (activeTab === 'truck') {
-      const truckItem = TRUCK_RV_SERVICES.find(t => t.id === selectedTruckId) || TRUCK_RV_SERVICES[0];
-      mainName = truckItem.name[currentLang];
-      basePrice = truckItem.id === 'truck_sleeper' ? 220 : truckItem.id === 'truck_daycab' ? 140 : 180;
-      duration = currentLang === 'fr' ? '2 h 30 min à 4 h' : '2.5 - 4 h';
-    }
-
-    const calculatedTotal = Math.round((basePrice + extrasSum) * 100) / 100;
-    const hasMinApplied = activeTab === 'carpet' && calculatedTotal > 0 && calculatedTotal < 80;
-    const finalDisplayTotal = hasMinApplied ? 80 : calculatedTotal;
-
-    return {
-      mainName,
-      basePrice,
-      extrasSum,
-      selectedExtrasList,
-      calculatedTotal,
-      finalDisplayTotal,
-      hasMinApplied,
-      duration
-    };
-  }, [activeTab, calcState, selectedFurniture, carpetQuote, selectedMattress, selectedTruckId, currentLang]);
-
-  // Compute unified BookingCart
+  // Compute unified BookingCart unconditionally across ALL categories
   const currentCart = useMemo<BookingCart>(() => {
     const items: CartItem[] = [];
 
-    if (activeTab === 'auto') {
-      const autoData = calculateAutoTotal(
-        calcState.vehicleCategory,
-        calcState.packageId,
-        calcState.selectedExtras,
-        calcState.extraQuantities || {}
-      );
-      const catLabel = {
-        fr: calcState.vehicleCategory === 'auto' ? 'Auto / Berline' : calcState.vehicleCategory === 'suv' ? 'VUS / SUV' : 'Camionnette / Van',
-        ua: calcState.vehicleCategory === 'auto' ? 'Легкове авто / Седан' : calcState.vehicleCategory === 'suv' ? 'Кросовер / VUS' : 'Пікап / Вен',
-        en: calcState.vehicleCategory === 'auto' ? 'Car / Sedan' : calcState.vehicleCategory === 'suv' ? 'SUV / Crossover' : 'Truck / Van'
-      };
-
-      items.push({
-        id: `${autoData.selectedPkg.id}_${calcState.vehicleCategory}`,
-        category: 'auto',
-        name: autoData.selectedPkg.title,
-        details: catLabel,
-        quantity: 1,
-        unitPrice: autoData.basePrice,
-        totalPrice: autoData.basePrice
-      });
-
-      const uniqueExtraIds = Array.from(new Set(calcState.selectedExtras));
-      uniqueExtraIds.forEach(extraId => {
-        const extra = EXTRA_SERVICES.find(e => e.id === extraId);
-        if (extra) {
-          const qty = Math.max(1, calcState.extraQuantities?.[extra.id] || 1);
-          items.push({
-            id: extra.id,
-            category: 'extra',
-            name: extra.name,
-            details: {
-              fr: extra.unit.fr,
-              ua: extra.unit.ua,
-              en: extra.unit.en
-            },
-            quantity: qty,
-            unitPrice: extra.price,
-            totalPrice: extra.price * qty
-          });
-        }
-      });
-    } else if (activeTab === 'furniture') {
-      Object.entries(selectedFurniture).forEach(([id, qty]) => {
-        const quantity = Number(qty) || 0;
-        if (quantity > 0) {
-          const item = FURNITURE_SERVICES.find(f => f.id === id);
-          if (item) {
-            items.push({
-              id: item.id,
-              category: 'furniture',
-              name: item.name,
-              details: {
-                fr: 'Nettoyage & Extraction à l\'eau chaude',
-                ua: 'Хімчистка та гаряча екстракція',
-                en: 'Hot water deep extraction'
-              },
-              quantity,
-              unitPrice: item.price,
-              totalPrice: item.price * quantity
-            });
-          }
-        }
-      });
-    } else if (activeTab === 'carpet') {
-      const formattedArea = formatAreaSqFt(carpetQuote.totalSqFt);
-      const unitShort = UNIT_LABELS[carpetUnit].short;
-      const roomBreakdownFr =
-        carpetInputMode === 'dimensions'
-          ? carpetQuote.calculatedRooms
-              .filter(r => r.areaSqFt > 0)
-              .map((r, idx) => {
-                const label = r.name?.trim() || `Pièce ${idx + 1}`;
-                return `${label} (${r.lengthParsed.value}×${r.widthParsed.value} ${unitShort} = ${formatAreaSqFt(r.areaSqFt)} pi²)`;
-              })
-              .join(', ')
-          : '';
-
-      if (carpetQuote.totalSqFt > 0) {
-        const carpetCost = carpetQuote.areaCost;
+    // 1. Auto detailing package (when !WINTER_MODE and explicitly selected)
+    if (!WINTER_MODE && selectedAutoPackageId) {
+      const selectedPkg = DETAILING_PACKAGES.find(p => p.id === selectedAutoPackageId);
+      if (selectedPkg) {
+        const vehicleKey: 'auto' | 'suv' | 'truck_van' =
+          calcState.vehicleCategory === 'suv' || calcState.vehicleCategory === 'truck_van'
+            ? calcState.vehicleCategory
+            : 'auto';
+        const basePrice = selectedPkg.prices[vehicleKey] ?? selectedPkg.prices.auto;
+        const catLabel = {
+          fr: vehicleKey === 'auto' ? 'Auto / Berline' : vehicleKey === 'suv' ? 'VUS / SUV' : 'Camionnette / Van',
+          ua: vehicleKey === 'auto' ? 'Легкове авто / Седан' : vehicleKey === 'suv' ? 'Кросовер / VUS' : 'Пікап / Вен',
+          en: vehicleKey === 'auto' ? 'Car / Sedan' : vehicleKey === 'suv' ? 'SUV / Crossover' : 'Truck / Van'
+        };
         items.push({
-          id: 'carpet_sqft',
-          category: 'carpet',
-          name: {
-            fr: `Nettoyage Tapis & Moquette (${formattedArea} pi²)`,
-            ua: `Хімчистка килима (${formattedArea} кв.фут)`,
-            en: `Carpet Deep Cleaning (${formattedArea} sq.ft)`
-          },
-          details: {
-            fr: roomBreakdownFr
-              ? `${formattedArea} pi² à 0,30 $/pi² • ${roomBreakdownFr}`
-              : `${formattedArea} pi² à 0,30 $/pi²`,
-            ua: roomBreakdownFr
-              ? `${formattedArea} кв.ф по 0,30 $/кв.ф • ${roomBreakdownFr}`
-              : `${formattedArea} кв.ф по 0,30 $/кв.ф`,
-            en: roomBreakdownFr
-              ? `${formattedArea} sq.ft at $0.30/sq.ft • ${roomBreakdownFr}`
-              : `${formattedArea} sq.ft at $0.30/sq.ft`
-          },
+          id: `${selectedPkg.id}_${vehicleKey}`,
+          category: 'auto',
+          name: selectedPkg.title,
+          details: catLabel,
           quantity: 1,
-          unitPrice: carpetCost,
-          totalPrice: carpetCost
+          unitPrice: basePrice,
+          totalPrice: basePrice
         });
       }
-      if (carpetQuote.cleanStairs > 0) {
-        const stairsTotal = carpetQuote.stairsCost;
+    }
+
+    // 2. Furniture & upholstered chairs
+    FURNITURE_SERVICES.forEach(item => {
+      const quantity = Number(selectedFurniture[item.id]) || 0;
+      if (quantity > 0) {
         items.push({
-          id: 'carpet_stairs',
-          category: 'carpet',
-          name: {
-            fr: "Marches d'escalier moquettées",
-            ua: 'Килимові сходинки',
-            en: 'Carpeted stairs (steps)'
-          },
+          id: item.id,
+          category: 'furniture',
+          name: item.name,
           details: {
-            fr: `${carpetQuote.cleanStairs} marche(s) à 6,00 $/marche (marches et contremarches)`,
-            ua: `${carpetQuote.cleanStairs} сходинок(ки) по 6,00 $/сходинка (сходинки та підсходинки)`,
-            en: `${carpetQuote.cleanStairs} step(s) at $6.00/step (steps and risers)`
+            fr: "Nettoyage & Extraction à l'eau chaude",
+            ua: 'Хімчистка та гаряча екстракція',
+            en: 'Hot water deep extraction'
           },
-          quantity: carpetQuote.cleanStairs,
-          unitPrice: STAIR_PRICE_PER_STEP,
-          totalPrice: stairsTotal
+          quantity,
+          unitPrice: item.price,
+          totalPrice: Math.round(item.price * quantity * 100) / 100
         });
       }
-    } else if (activeTab === 'mattress') {
-      Object.entries(selectedMattress).forEach(([id, qty]) => {
-        const quantity = Number(qty) || 0;
-        if (quantity > 0) {
-          const item = MATTRESS_SERVICES.find(m => m.id === id);
-          if (item) {
-            items.push({
-              id: item.id,
-              category: 'mattress',
-              name: item.name,
-              details: {
-                fr: 'Désinfection & Élimination acariens',
-                ua: 'Дезінфекція та захист від пилових кліщів',
-                en: 'Deep sanitization & anti-mite'
-              },
-              quantity,
-              unitPrice: item.price,
-              totalPrice: item.price * quantity
-            });
-          }
-        }
-      });
-    } else if (activeTab === 'truck') {
-      const truckItem = TRUCK_RV_SERVICES.find(t => t.id === selectedTruckId) || TRUCK_RV_SERVICES[0];
-      const truckPrice = truckItem.id === 'truck_sleeper' ? 220 : truckItem.id === 'truck_daycab' ? 140 : 180;
+    });
+
+    // 3. Carpets (manual sq.ft or multi-room dimensions) + carpeted stairs
+    const formattedArea = formatAreaSqFt(carpetQuote.totalSqFt);
+    const unitShort = UNIT_LABELS[carpetUnit].short;
+    const roomBreakdownFr =
+      carpetInputMode === 'dimensions'
+        ? carpetQuote.calculatedRooms
+            .filter(r => r.areaSqFt > 0)
+            .map((r, idx) => {
+              const label = r.name?.trim() || `Pièce ${idx + 1}`;
+              return `${label} (${r.lengthParsed.value}×${r.widthParsed.value} ${unitShort} = ${formatAreaSqFt(r.areaSqFt)} pi²)`;
+            })
+            .join(', ')
+        : '';
+
+    if (carpetQuote.totalSqFt > 0) {
+      const carpetCost = carpetQuote.areaCost;
       items.push({
-        id: truckItem.id,
-        category: 'truck',
-        name: truckItem.name,
-        details: truckItem.description,
+        id: 'carpet_sqft',
+        category: 'carpet',
+        name: {
+          fr: `Nettoyage Tapis & Moquette (${formattedArea} pi²)`,
+          ua: `Хімчистка килима (${formattedArea} кв.фут)`,
+          en: `Carpet Deep Cleaning (${formattedArea} sq.ft)`
+        },
+        details: {
+          fr: roomBreakdownFr
+            ? `${formattedArea} pi² à 0,30 $/pi² • ${roomBreakdownFr}`
+            : `${formattedArea} pi² à 0,30 $/pi²`,
+          ua: roomBreakdownFr
+            ? `${formattedArea} кв.ф по 0,30 $/кв.ф • ${roomBreakdownFr}`
+            : `${formattedArea} кв.ф по 0,30 $/кв.ф`,
+          en: roomBreakdownFr
+            ? `${formattedArea} sq.ft at $0.30/sq.ft • ${roomBreakdownFr}`
+            : `${formattedArea} sq.ft at $0.30/sq.ft`
+        },
         quantity: 1,
-        unitPrice: truckPrice,
-        totalPrice: truckPrice
+        unitPrice: carpetCost,
+        totalPrice: carpetCost
       });
     }
 
-    return calculateCartSummary(items, activeTab);
-  }, [activeTab, calcState, selectedFurniture, carpetQuote, carpetInputMode, carpetUnit, selectedMattress, selectedTruckId]);
+    if (carpetQuote.cleanStairs > 0) {
+      const stairsTotal = carpetQuote.stairsCost;
+      items.push({
+        id: 'carpet_stairs',
+        category: 'carpet',
+        name: {
+          fr: "Marches d'escalier moquettées",
+          ua: 'Килимові сходинки',
+          en: 'Carpeted stairs (steps)'
+        },
+        details: {
+          fr: `${carpetQuote.cleanStairs} marche(s) à 6,00 $/marche (marches et contremarches)`,
+          ua: `${carpetQuote.cleanStairs} сходинок(ки) по 6,00 $/сходинка (сходинки та підсходинки)`,
+          en: `${carpetQuote.cleanStairs} step(s) at $6.00/step (steps and risers)`
+        },
+        quantity: carpetQuote.cleanStairs,
+        unitPrice: STAIR_PRICE_PER_STEP,
+        totalPrice: stairsTotal
+      });
+    }
+
+    // 4. Mattresses
+    MATTRESS_SERVICES.forEach(item => {
+      const quantity = Number(selectedMattress[item.id]) || 0;
+      if (quantity > 0) {
+        items.push({
+          id: item.id,
+          category: 'mattress',
+          name: item.name,
+          details: {
+            fr: 'Désinfection & Élimination acariens',
+            ua: 'Дезінфекція та захист від пилових кліщів',
+            en: 'Deep sanitization & anti-mite'
+          },
+          quantity,
+          unitPrice: item.price,
+          totalPrice: Math.round(item.price * quantity * 100) / 100
+        });
+      }
+    });
+
+    // 5. Heavy Trucks & RVs
+    TRUCK_RV_SERVICES.forEach(truckItem => {
+      const quantity = Number(selectedTrucks[truckItem.id]) || 0;
+      if (quantity > 0) {
+        const truckPrice = getTruckUnitPrice(truckItem.id);
+        items.push({
+          id: truckItem.id,
+          category: 'truck',
+          name: truckItem.name,
+          details: truckItem.description,
+          quantity,
+          unitPrice: truckPrice,
+          totalPrice: Math.round(truckPrice * quantity * 100) / 100
+        });
+      }
+    });
+
+    // 6. Extra Services & Add-ons (persisted across all categories)
+    const uniqueExtraIds = Array.from(new Set(calcState.selectedExtras || []));
+    uniqueExtraIds.forEach(extraId => {
+      if (WINTER_MODE && (extraId === 'child_seat' || extraId === 'heavy_dirt')) return;
+      const extra = EXTRA_SERVICES.find(e => e.id === extraId);
+      if (extra) {
+        const qty = Math.max(1, Number(calcState.extraQuantities?.[extra.id]) || 1);
+        items.push({
+          id: extra.id,
+          category: 'extra',
+          name: extra.name,
+          details: {
+            fr: extra.unit.fr,
+            ua: extra.unit.ua,
+            en: extra.unit.en
+          },
+          quantity: qty,
+          unitPrice: extra.price,
+          totalPrice: Math.round(extra.price * qty * 100) / 100
+        });
+      }
+    });
+
+    return calculateCartSummary(items, activeTab === 'stairs' ? 'carpet' : activeTab, workerCount);
+  }, [
+    activeTab,
+    selectedAutoPackageId,
+    calcState,
+    selectedFurniture,
+    carpetQuote,
+    carpetInputMode,
+    carpetUnit,
+    selectedMattress,
+    selectedTrucks,
+    workerCount
+  ]);
+
+  // Tab item counters for persistent visual indicator across categories
+  const categoryCounts = useMemo(() => {
+    const autoCount = !WINTER_MODE && selectedAutoPackageId ? 1 : 0;
+    const furnitureCount = Object.values(selectedFurniture).reduce((s, q) => s + (Number(q) || 0), 0);
+    const carpetCount = carpetQuote.totalSqFt > 0 ? 1 : 0;
+    const stairsCount = carpetQuote.cleanStairs > 0 ? carpetQuote.cleanStairs : 0;
+    const mattressCount = Object.values(selectedMattress).reduce((s, q) => s + (Number(q) || 0), 0);
+    const truckCount = Object.values(selectedTrucks).reduce((s, q) => s + (Number(q) || 0), 0);
+    return {
+      auto: autoCount,
+      furniture: furnitureCount,
+      carpet: carpetCount,
+      stairs: stairsCount,
+      mattress: mattressCount,
+      truck: truckCount
+    };
+  }, [selectedAutoPackageId, selectedFurniture, carpetQuote.totalSqFt, carpetQuote.cleanStairs, selectedMattress, selectedTrucks]);
 
   // Keep parent cart state in sync without stale calcState loop
   React.useEffect(() => {
@@ -629,14 +650,79 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
   };
 
   const handleUpdateExtraQuantity = (extraId: string, quantity: number) => {
-    const cleanQty = Math.max(1, quantity);
+    const cleanQty = Math.floor(quantity);
+    if (cleanQty <= 0) {
+      setCalcState(prev => {
+        const nextQuantities = { ...(prev.extraQuantities || {}) };
+        delete nextQuantities[extraId];
+        return {
+          ...prev,
+          selectedExtras: (prev.selectedExtras || []).filter(id => id !== extraId),
+          extraQuantities: nextQuantities
+        };
+      });
+      return;
+    }
     setCalcState(prev => ({
       ...prev,
+      selectedExtras: Array.from(new Set([...(prev.selectedExtras || []), extraId])),
       extraQuantities: {
         ...(prev.extraQuantities || {}),
         [extraId]: cleanQty
       }
     }));
+  };
+
+  // Update quantity or delete any individual item directly from the unified cart summary
+  const handleUpdateUnifiedItemQuantity = (item: CartItem, nextQty: number) => {
+    const cleanQty = Math.max(0, Math.floor(nextQty));
+    if (item.category === 'furniture') {
+      setSelectedFurniture(prev => {
+        const next = { ...prev };
+        if (cleanQty <= 0) delete next[item.id];
+        else next[item.id] = cleanQty;
+        return next;
+      });
+      return;
+    }
+    if (item.id === 'carpet_sqft') {
+      if (cleanQty <= 0) {
+        setCarpetManualAreaInput('0');
+        setCarpetRooms([{ id: 'room_1', name: '', lengthInput: '', widthInput: '' }]);
+      }
+      return;
+    }
+    if (item.id === 'carpet_stairs') {
+      setCarpetStairsInput(String(cleanQty));
+      return;
+    }
+    if (item.category === 'mattress') {
+      setSelectedMattress(prev => {
+        const next = { ...prev };
+        if (cleanQty <= 0) delete next[item.id];
+        else next[item.id] = cleanQty;
+        return next;
+      });
+      return;
+    }
+    if (item.category === 'truck') {
+      setSelectedTrucks(prev => {
+        const next = { ...prev };
+        if (cleanQty <= 0) delete next[item.id];
+        else next[item.id] = cleanQty;
+        return next;
+      });
+      return;
+    }
+    if (item.category === 'extra') {
+      handleUpdateExtraQuantity(item.id, cleanQty);
+      return;
+    }
+    if (item.category === 'auto') {
+      if (cleanQty <= 0) {
+        setSelectedAutoPackageId(null);
+      }
+    }
   };
 
   const handleBook = () => {
@@ -660,22 +746,22 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
       carpetDetailsSummaryParts.push(`Escaliers : ${carpetQuote.cleanStairs} marche(s)`);
     }
 
-    const enrichedState: AutoCalculatorState =
-      activeTab === 'carpet'
-        ? {
-            ...calcState,
-            carpetSqFt: carpetQuote.totalSqFt,
-            carpetStairsCount: carpetQuote.cleanStairs,
-            carpetInputMode,
-            carpetUnit,
-            carpetDetailsSummary: carpetDetailsSummaryParts.join(' | ')
-          }
-        : calcState;
+    const hasCarpetSelections = carpetQuote.totalSqFt > 0 || carpetQuote.cleanStairs > 0;
+    const enrichedState: AutoCalculatorState = hasCarpetSelections
+      ? {
+          ...calcState,
+          carpetSqFt: carpetQuote.totalSqFt,
+          carpetStairsCount: carpetQuote.cleanStairs,
+          carpetInputMode,
+          carpetUnit,
+          carpetDetailsSummary: carpetDetailsSummaryParts.join(' | ')
+        }
+      : calcState;
 
     if (onOpenBookingWithCart) {
       onOpenBookingWithCart(currentCart, enrichedState);
     } else if (onOpenBookingWithDetails) {
-      onOpenBookingWithDetails(enrichedState, calculation.finalDisplayTotal);
+      onOpenBookingWithDetails(enrichedState, currentCart.totalPrice);
     }
   };
 
@@ -703,15 +789,15 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
               <span className="text-xs font-black uppercase text-[#15803D] tracking-wider">
                 {currentLang === 'fr' 
                   ? (WINTER_MODE
-                      ? 'Cliquez pour choisir votre service (Sofa, Tapis, Matelas, Camion) :'
-                      : 'Cliquez pour choisir votre service (Auto, Sofa, Tapis, Matelas, Camion) :')
+                      ? 'Cliquez pour choisir votre service (Sofa, Tapis, Escaliers, Matelas, Camion) :'
+                      : 'Cliquez pour choisir votre service (Auto, Sofa, Tapis, Escaliers, Matelas, Camion) :')
                   : currentLang === 'ua' 
                   ? (WINTER_MODE
-                      ? 'Натисніть нижче, щоб обрати послугу (Sofa, Tapis, Matelas, Camion) :'
-                      : 'Натисніть нижче, щоб обрати послугу (Auto, Sofa, Tapis, Matelas, Camion) :')
+                      ? 'Натисніть нижче, щоб обрати послугу (Дивани, Килими, Сходи, Матраци, Авто/Вантаж) :'
+                      : 'Натисніть нижче, щоб обрати послугу (Авто, Дивани, Килими, Сходи, Матраци, Вантажівки) :')
                   : (WINTER_MODE
-                      ? 'Click below to select your service (Sofa, Tapis, Mattress, Truck) :'
-                      : 'Click below to select your service (Auto, Sofa, Tapis, Mattress, Truck) :')}
+                      ? 'Click below to select your service (Sofa, Carpet, Stairs, Mattress, Truck) :'
+                      : 'Click below to select your service (Auto, Sofa, Carpet, Stairs, Mattress, Truck) :')}
               </span>
             </div>
           </div>
@@ -729,6 +815,11 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
                 }`}
               >
                 <span>{t.tabAuto}</span>
+                {categoryCounts.auto > 0 && (
+                  <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${activeTab === 'auto' ? 'bg-white text-[#15803D]' : 'bg-[#16A34A] text-white'}`}>
+                    {categoryCounts.auto}
+                  </span>
+                )}
               </button>
             )}
             <button
@@ -741,6 +832,11 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
               }`}
             >
               <span>{t.tabFurniture}</span>
+              {categoryCounts.furniture > 0 && (
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${activeTab === 'furniture' ? 'bg-white text-[#15803D]' : 'bg-[#16A34A] text-white'}`}>
+                  {categoryCounts.furniture}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -752,6 +848,27 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
               }`}
             >
               <span>{t.tabCarpet}</span>
+              {categoryCounts.carpet > 0 && (
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${activeTab === 'carpet' ? 'bg-white text-[#15803D]' : 'bg-[#16A34A] text-white'}`}>
+                  {categoryCounts.carpet}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleTabSelect('stairs')}
+              className={`px-4 sm:px-6 py-3 rounded-xl text-xs sm:text-sm font-black uppercase tracking-wider transition-all cursor-pointer flex items-center gap-2 ${
+                activeTab === 'stairs'
+                  ? 'bg-[#16A34A] text-white shadow-md shadow-[#16A34A]/25 scale-102 ring-2 ring-[#BEE7CB]'
+                  : 'text-[#3E6552] hover:text-[#0D2818] bg-white border border-[#D5EAD9] hover:border-[#16A34A]'
+              }`}
+            >
+              <span>{t.tabStairs}</span>
+              {categoryCounts.stairs > 0 && (
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${activeTab === 'stairs' ? 'bg-white text-[#15803D]' : 'bg-[#16A34A] text-white'}`}>
+                  {categoryCounts.stairs}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -763,6 +880,11 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
               }`}
             >
               <span>{t.tabMattress}</span>
+              {categoryCounts.mattress > 0 && (
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${activeTab === 'mattress' ? 'bg-white text-[#15803D]' : 'bg-[#16A34A] text-white'}`}>
+                  {categoryCounts.mattress}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -774,6 +896,11 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
               }`}
             >
               <span>{t.tabTruck}</span>
+              {categoryCounts.truck > 0 && (
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${activeTab === 'truck' ? 'bg-white text-[#15803D]' : 'bg-[#16A34A] text-white'}`}>
+                  {categoryCounts.truck}
+                </span>
+              )}
             </button>
           </div>
         </div>
@@ -849,14 +976,17 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
                   </h3>
                   <div className="space-y-2.5">
                     {DETAILING_PACKAGES.map((pkg) => {
-                      const isSelected = calcState.packageId === pkg.id;
+                      const isSelected = selectedAutoPackageId === pkg.id;
                       const price = pkg.prices[calcState.vehicleCategory as 'auto' | 'suv' | 'truck_van'] || pkg.prices.auto;
 
                       return (
                         <button
                           key={pkg.id}
                           type="button"
-                          onClick={() => setCalcState(prev => ({ ...prev, packageId: pkg.id }))}
+                          onClick={() => {
+                            setSelectedAutoPackageId(prev => (prev === pkg.id ? null : pkg.id));
+                            setCalcState(prev => ({ ...prev, packageId: pkg.id }));
+                          }}
                           className={`w-full p-3.5 rounded-xl border text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
                             isSelected
                               ? 'bg-[#EAF6EE] border-[#16A34A] text-[#0D2818] shadow-xs'
@@ -876,105 +1006,6 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
                             {price} $ CAD
                           </span>
                         </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Add-ons */}
-                <div className="bg-[#F8FCF9] border border-[#D5EAD9] rounded-2xl p-5 sm:p-6 space-y-3.5 shadow-xs">
-                  <h3 className="font-heading text-sm font-black text-[#0D2818] uppercase tracking-wider flex items-center gap-2">
-                    <PlusCircle className="w-4 h-4 text-[#16A34A]" />
-                    <span>{t.step3Extras}</span>
-                  </h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {EXTRA_SERVICES.map((extra) => {
-                      const isChecked = calcState.selectedExtras.includes(extra.id);
-                      const isUnitBased = extra.id === 'difficult_stains' || extra.id === 'odor_treatment';
-                      const qty = Math.max(1, calcState.extraQuantities?.[extra.id] || 1);
-                      const totalExtraPrice = extra.price * qty;
-                      const totalExtraHours = (extra.durationHours ?? 1) * qty;
-
-                      return (
-                        <div
-                          key={extra.id}
-                          className={`p-3 rounded-xl border text-left transition-all ${
-                            isChecked
-                              ? 'bg-[#EAF6EE] border-[#16A34A] text-[#0D2818] shadow-xs ring-1 ring-[#16A34A]'
-                              : 'bg-white border-[#D5EAD9] text-[#3E6552] hover:border-[#16A34A]'
-                          }`}
-                        >
-                          <div 
-                            role="checkbox"
-                            aria-checked={isChecked}
-                            tabIndex={0}
-                            onClick={() => handleToggleExtra(extra.id)}
-                            onKeyDown={(e) => {
-                              if (e.key === ' ' || e.key === 'Enter') {
-                                e.preventDefault();
-                                handleToggleExtra(extra.id);
-                              }
-                            }}
-                            className="flex items-start justify-between gap-2.5 cursor-pointer select-none"
-                          >
-                            <div className="flex items-start gap-2.5 min-w-0">
-                              <div className={`w-4 h-4 rounded mt-0.5 flex items-center justify-center shrink-0 transition-colors ${
-                                isChecked ? 'bg-[#16A34A] text-white' : 'border border-[#C6ECCF] bg-white'
-                              }`}>
-                                {isChecked && <Check className="w-3 h-3 stroke-[3]" />}
-                              </div>
-                              <div>
-                                <span className="text-xs font-bold text-[#0D2818] leading-snug block">
-                                  {extra.name[currentLang]}
-                                </span>
-                                <span className="text-[11px] font-mono font-bold text-[#15803D] block mt-0.5">
-                                  {extra.unit[currentLang]}
-                                </span>
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Stepper for unit-based items when checked */}
-                          {isChecked && isUnitBased && (
-                            <div className="mt-2.5 pt-2 border-t border-[#BEE7CB] flex flex-wrap sm:flex-nowrap items-center justify-between gap-1.5 text-xs">
-                              <span className="font-bold text-[#0D2818] text-[11px] truncate">
-                                {extra.id === 'difficult_stains' 
-                                  ? (currentLang === 'fr' ? 'Nombre de taches :' : currentLang === 'ua' ? 'Кількість плям :' : 'Number of stains :')
-                                  : (currentLang === 'fr' ? "Nombre d'interventions :" : currentLang === 'ua' ? 'Кількість процедур :' : 'Number of treatments :')}
-                              </span>
-                              <div className="flex items-center gap-1 shrink-0 ml-auto">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleUpdateExtraQuantity(extra.id, qty - 1);
-                                  }}
-                                  className="w-6 h-6 rounded bg-white border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer shrink-0"
-                                  aria-label="Diminuer"
-                                >
-                                  -
-                                </button>
-                                <span className="font-mono font-bold text-xs text-[#0D2818] min-w-[18px] text-center shrink-0">
-                                  {qty}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleUpdateExtraQuantity(extra.id, qty + 1);
-                                  }}
-                                  className="w-6 h-6 rounded bg-white border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer shrink-0"
-                                  aria-label="Augmenter"
-                                >
-                                  +
-                                </button>
-                                <span className="font-mono font-bold text-[#15803D] text-[10px] sm:text-[11px] ml-1 bg-white px-1.5 py-0.5 rounded border border-[#BEE7CB] shrink-0 whitespace-nowrap">
-                                  +{totalExtraPrice} $ · +{formatSingleDuration(Math.round((extra.durationHours ?? 1) * 60) * qty, currentLang)}
-                                </span>
-                              </div>
-                            </div>
-                          )}
-                        </div>
                       );
                     })}
                   </div>
@@ -1072,15 +1103,15 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
 
                     <input
                       type="range"
-                      min="50"
+                      min="0"
                       max="1500"
                       step="25"
-                      value={Math.min(1500, Math.max(50, carpetQuote.manualSqFt || 50))}
+                      value={Math.min(1500, Math.max(0, carpetQuote.manualSqFt || 0))}
                       onChange={(e) => setCarpetManualAreaInput(e.target.value)}
                       className="w-full cursor-pointer accent-[#16A34A]"
                     />
                     <div className="flex justify-between text-[10px] text-[#527964] font-mono">
-                      <span>50 pi² (15 $)</span>
+                      <span>0 pi² (0 $)</span>
                       <span>500 pi² (150 $)</span>
                       <span>1500 pi² (450 $)</span>
                     </div>
@@ -1373,6 +1404,120 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
               </div>
             )}
 
+            {/* TAB 3B: DEDICATED STAIRS CALCULATOR (synced to the exact same $6.00/step logic) */}
+            {activeTab === 'stairs' && (
+              <div
+                id="stairs-calculator-section"
+                className="bg-[#F8FCF9] border border-[#D5EAD9] rounded-2xl p-5 sm:p-6 space-y-4 animate-fade-in shadow-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-heading text-sm font-black text-[#0D2818] uppercase tracking-wider flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-[#16A34A]" />
+                    <span>
+                      {currentLang === 'fr'
+                        ? 'Nettoyage d’escaliers en tapis'
+                        : currentLang === 'ua'
+                        ? 'Хімчистка килимових сходів'
+                        : 'Carpeted Stair Cleaning'}
+                    </span>
+                  </h3>
+                  <span className="text-xs font-mono font-bold text-[#15803D] bg-[#EAF6EE] px-2.5 py-1 rounded-lg border border-[#BEE7CB]">
+                    {currentLang === 'fr'
+                      ? '6,00 $ CAD / marche'
+                      : currentLang === 'ua'
+                      ? '6,00 $ CAD / сходинка'
+                      : '$6.00 CAD / step'}
+                  </span>
+                </div>
+
+                <div className="p-4 rounded-xl bg-white border border-[#D5EAD9] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="stairs-tab-input"
+                      className="text-xs sm:text-sm font-bold text-[#0D2818] block"
+                    >
+                      {t.stairsLabel}
+                    </label>
+                    <span className="text-[11px] text-[#4F7A64] block">
+                      {currentLang === 'fr'
+                        ? 'Extraction complète marches & contremarches'
+                        : currentLang === 'ua'
+                        ? 'Повна хімчистка сходинок та підсходинок'
+                        : 'Full deep extraction steps & risers'}
+                    </span>
+                    {!stairsParsed.isValid && (
+                      <p className="text-[11px] font-semibold text-red-600 mt-1 flex items-center gap-1">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {stairsParsed.errorCode === 'negative' ? t.carpetErrNegative : t.carpetErrInvalid}
+                        </span>
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setCarpetStairsInput(String(Math.max(0, carpetStairsCount - 1)))}
+                      className="w-8 h-8 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer"
+                      aria-label="Diminuer marches"
+                    >
+                      -
+                    </button>
+                    <input
+                      id="stairs-tab-input"
+                      type="text"
+                      inputMode="numeric"
+                      value={carpetStairsInput}
+                      onChange={(e) => setCarpetStairsInput(e.target.value)}
+                      className={`w-16 text-center rounded-lg py-1.5 font-mono font-bold text-base sm:text-sm text-[#0D2818] bg-[#F8FCF9] focus:outline-none ${
+                        !stairsParsed.isValid
+                          ? 'border-2 border-red-500 bg-red-50'
+                          : 'border border-[#C6ECCF] focus:border-[#16A34A] focus:bg-white'
+                      }`}
+                      aria-label="Nombre de marches"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setCarpetStairsInput(String(carpetStairsCount + 1))}
+                      className="w-8 h-8 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer"
+                      aria-label="Augmenter marches"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live Stairs Cost Calculation Bar */}
+                <div className="p-3.5 rounded-xl bg-[#EAF6EE] border border-[#BEE7CB] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div>
+                    <span className="text-[#3E6552] font-bold block">
+                      {currentLang === 'fr'
+                        ? 'Nombre de marches :'
+                        : currentLang === 'ua'
+                        ? 'Кількість сходинок :'
+                        : 'Number of steps :'}
+                    </span>
+                    <span className="font-mono font-black text-base text-[#0D2818]">
+                      {carpetStairsCount} × {formatCadPrice(STAIR_PRICE_PER_STEP)} $ CAD
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[#3E6552] font-bold block">
+                      {currentLang === 'fr'
+                        ? 'Coût total escaliers :'
+                        : currentLang === 'ua'
+                        ? 'Вартість чистки сходів :'
+                        : 'Stairs cleaning cost :'}
+                    </span>
+                    <span className="font-mono font-black text-base text-[#15803D]">
+                      {formatCadPrice(carpetQuote.stairsCost)} $ CAD
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* TAB 4: MATTRESS */}
             {activeTab === 'mattress' && (
               <div className="bg-[#F8FCF9] border border-[#D5EAD9] rounded-2xl p-5 sm:p-6 space-y-4 animate-fade-in shadow-xs">
@@ -1427,33 +1572,176 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
                   <span>Poids Lourds & Véhicules Récréatifs</span>
                 </h3>
                 <div className="space-y-3">
-                  {TRUCK_RV_SERVICES.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setSelectedTruckId(item.id)}
-                      className={`w-full p-3.5 rounded-xl border text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
-                        selectedTruckId === item.id
-                          ? 'bg-[#EAF6EE] border-[#16A34A] text-[#0D2818] shadow-xs'
-                          : 'bg-white border-[#D5EAD9] text-[#3E6552]'
-                      }`}
-                    >
-                      <div>
-                        <span className="text-xs font-bold text-[#0D2818] block">{item.name[currentLang]}</span>
-                        <span className="text-[11px] text-[#4F7A64]">{item.description[currentLang]}</span>
+                  {TRUCK_RV_SERVICES.map((item) => {
+                    const count = selectedTrucks[item.id] || 0;
+                    const unitPrice = getTruckUnitPrice(item.id);
+                    return (
+                      <div
+                        key={item.id}
+                        className={`p-3.5 rounded-xl border transition-all flex items-center justify-between gap-3 ${
+                          count > 0
+                            ? 'bg-[#EAF6EE] border-[#16A34A] text-[#0D2818] shadow-xs'
+                            : 'bg-white border-[#D5EAD9] text-[#3E6552]'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <span className="text-xs font-bold text-[#0D2818] block">{item.name[currentLang]}</span>
+                          <span className="text-[11px] text-[#4F7A64] block">{item.description[currentLang]}</span>
+                          <span className="text-xs font-mono font-bold text-[#15803D] inline-block mt-1">
+                            {unitPrice} $ CAD <span className="text-[10px] font-normal text-[#648B75]">({item.priceFrom})</span>
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedTrucks(prev => ({
+                                ...prev,
+                                [item.id]: Math.max(0, (prev[item.id] || 0) - 1)
+                              }))
+                            }
+                            className="w-7 h-7 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer"
+                          >
+                            -
+                          </button>
+                          <span className="w-6 text-center font-mono font-bold text-sm text-[#0D2818]">{count}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedTrucks(prev => ({
+                                ...prev,
+                                [item.id]: (prev[item.id] || 0) + 1
+                              }))
+                            }
+                            className="w-7 h-7 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer"
+                          >
+                            +
+                          </button>
+                        </div>
                       </div>
-                      <span className="font-mono font-bold text-xs text-[#15803D] shrink-0 bg-white px-2.5 py-1 rounded border border-[#BEE7CB]">
-                        {item.priceFrom}
-                      </span>
-                    </button>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
 
+            {/* Shared Extra Services & Add-ons (always accessible across all categories) */}
+            <div className="bg-[#F8FCF9] border border-[#D5EAD9] rounded-2xl p-5 sm:p-6 space-y-3.5 shadow-xs">
+              <h3 className="font-heading text-sm font-black text-[#0D2818] uppercase tracking-wider flex items-center gap-2">
+                <PlusCircle className="w-4 h-4 text-[#16A34A]" />
+                <span>{t.step3Extras}</span>
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {(WINTER_MODE
+                  ? EXTRA_SERVICES.filter(e => e.id !== 'child_seat' && e.id !== 'heavy_dirt')
+                  : EXTRA_SERVICES
+                ).map((extra) => {
+                  const isChecked = (calcState.selectedExtras || []).includes(extra.id);
+                  const isUnitBased = extra.id === 'difficult_stains' || extra.id === 'odor_treatment';
+                  const qty = Math.max(1, calcState.extraQuantities?.[extra.id] || 1);
+                  const totalExtraPrice = extra.price * qty;
+                  const dynamicExtraDuration = calculateDynamicDuration(totalExtraPrice, workerCount).formatted[currentLang];
+
+                  return (
+                    <div
+                      key={extra.id}
+                      className={`p-3 rounded-xl border text-left transition-all ${
+                        isChecked
+                          ? 'bg-[#EAF6EE] border-[#16A34A] text-[#0D2818] shadow-xs ring-1 ring-[#16A34A]'
+                          : 'bg-white border-[#D5EAD9] text-[#3E6552] hover:border-[#16A34A]'
+                      }`}
+                    >
+                      <div
+                        role="checkbox"
+                        aria-checked={isChecked}
+                        tabIndex={0}
+                        onClick={() => handleToggleExtra(extra.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === ' ' || e.key === 'Enter') {
+                            e.preventDefault();
+                            handleToggleExtra(extra.id);
+                          }
+                        }}
+                        className="flex items-start justify-between gap-2.5 cursor-pointer select-none"
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <div className={`w-4 h-4 rounded mt-0.5 flex items-center justify-center shrink-0 transition-colors ${
+                            isChecked ? 'bg-[#16A34A] text-white' : 'border border-[#C6ECCF] bg-white'
+                          }`}>
+                            {isChecked && <Check className="w-3 h-3 stroke-[3]" />}
+                          </div>
+                          <div>
+                            <span className="text-xs font-bold text-[#0D2818] leading-snug block">
+                              {extra.name[currentLang]}
+                            </span>
+                            <span className="text-[11px] font-mono font-bold text-[#15803D] block mt-0.5">
+                              {extra.unit[currentLang]}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {isChecked && (
+                        <div className="mt-2.5 pt-2 border-t border-[#BEE7CB] flex flex-wrap sm:flex-nowrap items-center justify-between gap-1.5 text-xs">
+                          {isUnitBased ? (
+                            <>
+                              <span className="font-bold text-[#0D2818] text-[11px] truncate">
+                                {extra.id === 'difficult_stains'
+                                  ? (currentLang === 'fr' ? 'Taches :' : currentLang === 'ua' ? 'Плями :' : 'Stains :')
+                                  : (currentLang === 'fr' ? 'Interventions :' : currentLang === 'ua' ? 'Процедури :' : 'Treatments :')}
+                              </span>
+                              <div className="flex items-center gap-1 shrink-0 ml-auto">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleUpdateExtraQuantity(extra.id, qty - 1);
+                                  }}
+                                  className="w-6 h-6 rounded bg-white border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer shrink-0"
+                                  aria-label="Diminuer"
+                                >
+                                  -
+                                </button>
+                                <span className="font-mono font-bold text-xs text-[#0D2818] min-w-[18px] text-center shrink-0">
+                                  {qty}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleUpdateExtraQuantity(extra.id, qty + 1);
+                                  }}
+                                  className="w-6 h-6 rounded bg-white border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer shrink-0"
+                                  aria-label="Augmenter"
+                                >
+                                  +
+                                </button>
+                                <span className="font-mono font-bold text-[#15803D] text-[10px] sm:text-[11px] ml-1 bg-white px-1.5 py-0.5 rounded border border-[#BEE7CB] shrink-0 whitespace-nowrap">
+                                  +{totalExtraPrice} $ · +{dynamicExtraDuration}
+                                </span>
+                              </div>
+                            </>
+                          ) : (
+                            <div className="w-full flex items-center justify-between text-[11px]">
+                              <span className="text-[#4F7A64] font-medium">
+                                {currentLang === 'fr' ? 'Ajouté au panier' : currentLang === 'ua' ? 'Додано в кошик' : 'Added to cart'}
+                              </span>
+                              <span className="font-mono font-bold text-[#15803D] bg-white px-1.5 py-0.5 rounded border border-[#BEE7CB]">
+                                +{totalExtraPrice} $ · +{dynamicExtraDuration}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
           </div>
 
-          {/* Right / Instant Summary Card (5 cols) */}
+          {/* Right / Unified Cart & Instant Summary Card (5 cols) */}
           <div className="lg:col-span-5">
             <div className="bg-[#F8FCF9] border-2 border-[#16A34A] rounded-2xl p-6 sm:p-7 shadow-lg space-y-5 sticky top-28">
               
@@ -1471,72 +1759,83 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
                 </div>
               </div>
 
+              {/* Unified Cart Items List across all categories */}
               <div className="space-y-2.5 text-xs">
-                {/* Forfait sélectionné */}
-                <div className="p-3 rounded-xl bg-white border border-[#D5EAD9] space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[#3E6552] font-semibold">{t.selectedPackageLabel} :</span>
-                    <span className="text-[#0D2818] font-bold text-right">{calculation.mainName}</span>
-                  </div>
-                  <div className="flex items-center justify-between pt-1 border-t border-[#F0F7F2] text-[11px]">
-                    <span className="text-[#648B75]">{t.packagePriceLabel} :</span>
-                    <span className="font-mono font-bold text-[#15803D]">{formatCadPrice(calculation.basePrice)} $ CAD</span>
-                  </div>
-                  {activeTab === 'carpet' && (carpetQuote.totalSqFt > 0 || carpetQuote.cleanStairs > 0) && (
-                    <div className="pt-1.5 border-t border-[#F0F7F2] space-y-1 text-[11px] text-[#3E6552]">
-                      {carpetQuote.totalSqFt > 0 && (
-                        <div className="flex items-center justify-between">
-                          <span>• {formatAreaSqFt(carpetQuote.totalSqFt)} pi² × {CARPET_PRICE_PER_SQ_FT.toFixed(2)} $ :</span>
-                          <span className="font-mono font-bold text-[#15803D]">{formatCadPrice(carpetQuote.areaCost)} $ CAD</span>
-                        </div>
-                      )}
-                      {carpetQuote.cleanStairs > 0 && (
-                        <div className="flex items-center justify-between">
-                          <span>• {carpetQuote.cleanStairs} × {STAIR_PRICE_PER_STEP.toFixed(2)} $ :</span>
-                          <span className="font-mono font-bold text-[#15803D]">{formatCadPrice(carpetQuote.stairsCost)} $ CAD</span>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Options sélectionnées */}
-                <div className="p-3 rounded-xl bg-white border border-[#D5EAD9] space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[#3E6552] font-semibold">{t.selectedOptionsLabel} :</span>
-                    {calculation.extrasSum > 0 ? (
-                      <span className="font-mono font-bold text-[#15803D]">+{calculation.extrasSum} $ CAD</span>
-                    ) : (
-                      <span className="text-[11px] text-[#648B75] italic">{t.noOptionsLabel}</span>
+                <div className="p-3 rounded-xl bg-white border border-[#D5EAD9] space-y-2.5">
+                  <div className="flex items-center justify-between border-b border-[#F0F7F2] pb-2">
+                    <span className="text-[#3E6552] font-bold uppercase text-[11px]">
+                      {t.cartItemsLabel} ({currentCart.items.length})
+                    </span>
+                    {currentCart.items.length > 0 && (
+                      <span className="font-mono font-bold text-[#15803D]">
+                        {formatCadPrice(currentCart.subtotal)} $ CAD
+                      </span>
                     )}
                   </div>
-                  {calculation.selectedExtrasList && calculation.selectedExtrasList.length > 0 && (
-                    <ul className="space-y-1.5 pt-1.5 border-t border-[#F0F7F2]">
-                      {calculation.selectedExtrasList.map(opt => {
-                        const qty = Math.max(1, calcState.extraQuantities?.[opt.id] || 1);
-                        const itemTotalPrice = opt.price * qty;
-                        const itemTotalMinutes = Math.round((opt.durationHours ?? 1) * 60) * qty;
-                        const durBadge = `+${formatSingleDuration(itemTotalMinutes, currentLang)}`;
-                        const unitName = opt.id === 'difficult_stains'
-                          ? (currentLang === 'fr' 
-                              ? (qty > 1 ? ` (${qty} taches)` : ' (1 tache)')
-                              : currentLang === 'ua'
-                              ? (qty > 1 ? ` (${qty} плям)` : ' (1 пляма)')
-                              : (qty > 1 ? ` (${qty} stains)` : ' (1 stain)'))
-                          : opt.id === 'odor_treatment'
-                          ? (currentLang === 'fr'
-                              ? (qty > 1 ? ` (${qty} interventions)` : ' (1 intervention)')
-                              : currentLang === 'ua'
-                              ? (qty > 1 ? ` (${qty} процедур)` : ' (1 процедура)')
-                              : (qty > 1 ? ` (${qty} treatments)` : ' (1 treatment)'))
-                          : (qty > 1 ? ` (${qty}x)` : '');
 
+                  {currentCart.items.length === 0 ? (
+                    <div className="py-4 text-center space-y-1">
+                      <p className="text-xs font-bold text-[#3E6552]">{t.emptyCartTitle}</p>
+                      <p className="text-[11px] text-[#648B75] leading-relaxed">{t.emptyCartHint}</p>
+                    </div>
+                  ) : (
+                    <ul className="space-y-2 max-h-72 overflow-y-auto pr-0.5">
+                      {currentCart.items.map((item) => {
+                        const isCarpetArea = item.id === 'carpet_sqft';
+                        const isAuto = item.category === 'auto';
                         return (
-                          <li key={opt.id} className="flex items-center justify-between text-[11px] text-[#0D2818]">
-                            <span className="truncate pr-2 font-medium">• {opt.name[currentLang]}{unitName} :</span>
-                            <span className="font-mono text-[#15803D] font-bold shrink-0">
-                              +{itemTotalPrice} $ CAD <span className="text-[#648B75] font-normal">({durBadge})</span>
-                            </span>
+                          <li
+                            key={item.id}
+                            className="p-2.5 rounded-lg bg-[#F8FCF9] border border-[#E2F2E6] flex items-start justify-between gap-2"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <span className="text-xs font-bold text-[#0D2818] block leading-snug">
+                                {item.name[currentLang] || item.name.fr}
+                              </span>
+                              {item.details && (
+                                <span className="text-[10px] text-[#4F7A64] block mt-0.5 leading-snug">
+                                  {item.details[currentLang] || item.details.fr}
+                                </span>
+                              )}
+                              {!isCarpetArea && !isAuto && (
+                                <div className="flex items-center gap-1.5 mt-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdateUnifiedItemQuantity(item, item.quantity - 1)}
+                                    className="w-6 h-6 rounded bg-white border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer"
+                                    aria-label="Diminuer quantité"
+                                  >
+                                    -
+                                  </button>
+                                  <span className="font-mono font-bold text-xs text-[#0D2818] min-w-[18px] text-center">
+                                    {item.quantity}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdateUnifiedItemQuantity(item, item.quantity + 1)}
+                                    className="w-6 h-6 rounded bg-white border border-[#BEE7CB] text-[#15803D] font-bold flex items-center justify-center hover:bg-[#16A34A] hover:text-white transition-colors cursor-pointer"
+                                    aria-label="Augmenter quantité"
+                                  >
+                                    +
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono font-black text-xs text-[#15803D] whitespace-nowrap">
+                                {formatCadPrice(item.totalPrice)} $ CAD
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateUnifiedItemQuantity(item, 0)}
+                                className="p-1.5 rounded-md text-[#648B75] hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+                                aria-label={t.removeItem}
+                                title={t.removeItem}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </li>
                         );
                       })}
@@ -1544,10 +1843,27 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
                   )}
                 </div>
 
-                {/* Durée totale estimée */}
-                <div className="flex items-center justify-between p-3 rounded-xl bg-white border border-[#D5EAD9]">
-                  <span className="text-[#3E6552] font-semibold">{t.estimatedTime}</span>
-                  <span className="text-[#15803D] font-mono font-bold text-sm">{calculation.duration}</span>
+                {/* Dynamic Duration based on internal admin crew settings */}
+                <div className="p-3 rounded-xl bg-white border border-[#D5EAD9] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#3E6552] font-semibold flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 text-[#16A34A]" />
+                      <span>{t.estimatedTime}</span>
+                    </span>
+                    <span className="text-[#15803D] font-mono font-bold text-sm">
+                      {currentCart.estimatedDuration[currentLang] || currentCart.estimatedDuration.fr}
+                    </span>
+                  </div>
+
+                  {currentCart.durationMinutes > getDayMaxDurationMinutes() && (
+                    <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 leading-snug">
+                      {currentLang === 'fr'
+                        ? 'Durée supérieure à une journée standard (13 h max). Un horaire sur mesure pourra être coordonné lors de la réservation.'
+                        : currentLang === 'ua'
+                        ? 'Тривалість перевищує стандартний робочий день (макс. 13 год). Під час бронювання можна узгодити індивідуальний графік.'
+                        : 'Duration exceeds standard single-day capacity (13 hrs max). Custom multi-day scheduling can be arranged when booking.'}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1558,11 +1874,9 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
                     {t.totalEstimated}
                   </span>
                   <div className="font-heading text-2xl sm:text-3xl lg:text-4xl font-black text-[#0D2818] tracking-tight whitespace-nowrap">
-                    {typeof calculation.finalDisplayTotal === 'number'
-                      ? (calculation.finalDisplayTotal % 1 === 0
-                          ? calculation.finalDisplayTotal
-                          : calculation.finalDisplayTotal.toFixed(2))
-                      : calculation.finalDisplayTotal} $ CAD
+                    {currentCart.totalPrice % 1 === 0
+                      ? currentCart.totalPrice
+                      : currentCart.totalPrice.toFixed(2)} $ CAD
                   </div>
                   <span className="text-[10px] text-[#3E6552] block font-mono mt-0.5">
                     CAD • Déplacement local inclus
@@ -1579,7 +1893,7 @@ export const CostCalculator: React.FC<CostCalculatorProps> = ({
               <div className="p-2.5 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] text-[11px] text-[#15803D] flex items-start gap-2">
                 <Info className="w-4 h-4 text-[#16A34A] shrink-0 mt-0.5" />
                 <span>
-                  {calculation.hasMinApplied
+                  {currentCart.minimumAdjustment > 0
                     ? (currentLang === 'fr'
                         ? 'Minimum de service mobile de 80 $ CAD appliqué pour le nettoyage de tapis uniquement.'
                         : currentLang === 'ua'

@@ -45,8 +45,12 @@ import {
   getScheduleRuleForDate,
   getTimeSlotOptionsForDate,
   validateBookingSchedule,
-  getLocalizedSlotLabel
+  getLocalizedSlotLabel,
+  getDayMaxDurationMinutes,
+  doesDurationFitInSlot
 } from '../config/bookingSchedule';
+import { calculateDynamicDuration } from '../utils/calculatorEngine';
+import { formatSingleDuration } from '../utils/durationFormatter';
 import {
   openOfficialSquareBooking,
   submitRealSquareBooking,
@@ -74,6 +78,8 @@ import { ensureGoogleMapsLoaded } from '../services/googleMapsLoader';
 import { VisualDatePicker } from './VisualDatePicker';
 import { WINTER_MODE } from '../config/winterMode';
 import { getApiUrl } from '../config/api';
+import { fetchBookingConfig, getCachedWorkerCount } from '../config/bookingConfig';
+import { trackSquareBookingConversion } from '../utils/googleAds';
 
 interface BookingModalProps {
   isOpen: boolean;
@@ -144,7 +150,9 @@ export const BookingModal: React.FC<BookingModalProps> = ({
   );
   const [vehicleMakeInput, setVehicleMakeInput] = useState('');
   const [vehicleModelInput, setVehicleModelInput] = useState('');
-  const [vehicleYearInput, setVehicleYearInput] = useState(new Date().getFullYear().toString());
+  const [vehicleYearInput, setVehicleYearInput] = useState(
+    WINTER_MODE ? '' : new Date().getFullYear().toString()
+  );
   const [vehicleMakeModelInput, setVehicleMakeModelInput] = useState('');
   const [furnitureDescInput, setFurnitureDescInput] = useState('');
   const [carpetDescInput, setCarpetDescInput] = useState('');
@@ -230,10 +238,13 @@ export const BookingModal: React.FC<BookingModalProps> = ({
   // Selected loyalty reward
   const [selectedLoyaltyReward, setSelectedLoyaltyReward] = useState<any | null>(null);
 
+  // Internal admin workerCount (synced via /api/booking-config)
+  const [adminWorkerCount, setAdminWorkerCount] = useState<number>(() => getCachedWorkerCount());
+
   // Local cart state
   const [cart, setCart] = useState<BookingCart>(() => {
     if (initialCart && initialCart.items.length > 0) {
-      return initialCart;
+      return calculateCartSummary(initialCart.items, initialCart.activeCategory, getCachedWorkerCount());
     }
     return createDefaultCart();
   });
@@ -241,7 +252,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
   const [formData, setFormData] = useState<AutoBookingFormData>({
     vehicleCategory: initialState?.vehicleCategory || (WINTER_MODE ? 'sofa' : 'suv'),
     vehicleMakeModel: '',
-    vehicleYear: new Date().getFullYear().toString(),
+    vehicleYear: WINTER_MODE ? '' : new Date().getFullYear().toString(),
     packageId: initialState?.packageId || 'complet',
     feetLength: initialState?.feetLength || 22,
     selectedExtras: initialState?.selectedExtras || [],
@@ -263,21 +274,44 @@ export const BookingModal: React.FC<BookingModalProps> = ({
   const [squareAvailabilityChecked, setSquareAvailabilityChecked] = useState(false);
   const [squareAvailabilityNotice, setSquareAvailabilityNotice] = useState<string | null>(null);
 
-  const handleDateSelect = async (newDate: string) => {
-    setFormData(prev => ({
-      ...prev,
-      preferredDate: newDate,
-      preferredTimeSlot: ''
-    }));
-
-    if (validationError?.field === 'preferredDate' || validationError?.field === 'preferredTimeSlot') {
-      setValidationError(null);
+  const workerCount = adminWorkerCount;
+  const requiredDurationMinutes = useMemo(() => {
+    if (typeof cart.durationMinutes === 'number' && cart.durationMinutes > 0) {
+      return cart.durationMinutes;
     }
+    return calculateDynamicDuration(cart.subtotal ?? cart.totalPrice ?? 0, workerCount).estimatedDurationMinutes;
+  }, [cart.durationMinutes, cart.subtotal, cart.totalPrice, workerCount]);
 
-    if (!newDate) {
+  const maxSingleDayMinutes = getDayMaxDurationMinutes();
+  const selectedDayCapacityMinutes = formData.preferredDate
+    ? getDayMaxDurationMinutes(formData.preferredDate)
+    : maxSingleDayMinutes;
+
+  const exceedsOverallSingleDay = requiredDurationMinutes > maxSingleDayMinutes;
+  const exceedsSelectedDayCapacity =
+    Boolean(formData.preferredDate) && requiredDurationMinutes > selectedDayCapacityMinutes;
+
+  const fetchAvailabilityForDateAndDuration = async (targetDate: string, targetDuration: number) => {
+    if (!targetDate) {
       setSquareAvailableSlots([]);
       setSquareAvailabilityChecked(false);
       setSquareAvailabilityNotice(null);
+      return;
+    }
+
+    const dayCapacity = getDayMaxDurationMinutes(targetDate);
+    if (targetDuration > maxSingleDayMinutes || targetDuration > dayCapacity) {
+      setSquareAvailableSlots([]);
+      setSquareAvailabilityChecked(true);
+      setIsLoadingSquareAvailability(false);
+      setFormData(prev => ({ ...prev, preferredTimeSlot: '' }));
+      setSquareAvailabilityNotice(
+        currentLang === 'en'
+          ? `Estimated job duration (${formatSingleDuration(targetDuration, 'en')}) exceeds single-day hours (${formatSingleDuration(dayCapacity, 'en')}).`
+          : currentLang === 'ua'
+          ? `Орієнтовна тривалість (${formatSingleDuration(targetDuration, 'ua')}) перевищує робочий день (${formatSingleDuration(dayCapacity, 'ua')}).`
+          : `La durée estimée (${formatSingleDuration(targetDuration, 'fr')}) dépasse les heures disponibles d'une journée (${formatSingleDuration(dayCapacity, 'fr')}).`
+      );
       return;
     }
 
@@ -285,25 +319,28 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     setSquareAvailabilityNotice(null);
 
     try {
-      const res = await checkSquareAvailability(newDate, undefined, currentLang);
+      const res = await checkSquareAvailability(targetDate, undefined, currentLang, targetDuration);
       if (res && res.success && Array.isArray(res.availabilities)) {
-        const slots = extractQuebecSlotsFromSquareAvailability(res.availabilities, newDate);
+        const slots = extractQuebecSlotsFromSquareAvailability(res.availabilities, targetDate, targetDuration);
         setSquareAvailableSlots(slots);
         setSquareAvailabilityChecked(true);
 
         if (slots.length > 0) {
-          setFormData(prev => ({
-            ...prev,
-            preferredTimeSlot: slots[0].value
-          }));
+          setFormData(prev => {
+            const currentStillValid = slots.some(s => s.value === prev.preferredTimeSlot);
+            return {
+              ...prev,
+              preferredTimeSlot: currentStillValid ? prev.preferredTimeSlot : slots[0].value
+            };
+          });
         } else {
           setFormData(prev => ({ ...prev, preferredTimeSlot: '' }));
           setSquareAvailabilityNotice(
             currentLang === 'en'
-              ? 'No available time slots for this date.'
+              ? `No continuous slot available for ${formatSingleDuration(targetDuration, 'en')} on this date.`
               : currentLang === 'ua'
-              ? 'Немає вільних слотів на цю дату.'
-              : 'Aucun créneau disponible pour cette date.'
+              ? `Немає вільного неперервного вікна на ${formatSingleDuration(targetDuration, 'ua')} у цей день.`
+              : `Aucun créneau continu disponible pour une durée de ${formatSingleDuration(targetDuration, 'fr')} à cette date.`
           );
         }
       } else {
@@ -333,6 +370,30 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     }
   };
 
+  const handleDateSelect = async (newDate: string) => {
+    setFormData(prev => ({
+      ...prev,
+      preferredDate: newDate,
+      preferredTimeSlot: ''
+    }));
+
+    if (validationError?.field === 'preferredDate' || validationError?.field === 'preferredTimeSlot') {
+      setValidationError(null);
+    }
+
+    await fetchAvailabilityForDateAndDuration(newDate, requiredDurationMinutes);
+  };
+
+  // Re-evaluate Square availability automatically whenever duration or workerCount changes while a date is selected
+  useEffect(() => {
+    if (!isOpen || !formData.preferredDate) return;
+    const timer = setTimeout(() => {
+      fetchAvailabilityForDateAndDuration(formData.preferredDate, requiredDurationMinutes);
+    }, 150);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requiredDurationMinutes]);
+
   // Maintain countdown timer linked to persistent session cooldown timestamp
   useEffect(() => {
     const cleanDigits = phoneInput.replace(/\D/g, '');
@@ -355,22 +416,38 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     };
   }, []);
 
-  // Check Square backend status and preload Google Maps on mount
+  // Check Square backend status, internal booking config, and preload Google Maps on mount
   useEffect(() => {
+    let active = true;
+    const syncWorkerConfig = () => {
+      fetchBookingConfig(true).then(cfg => {
+        if (!active) return;
+        setAdminWorkerCount(cfg.workerCount);
+        setCart(prev => calculateCartSummary(prev.items, prev.activeCategory, cfg.workerCount));
+      });
+    };
+    syncWorkerConfig();
+    window.addEventListener('booking_config_updated', syncWorkerConfig);
+
     if (isOpen) {
       checkSquareServerStatus(currentLang)
-        .then(status => setSquareStatus(status))
-        .catch(() => setSquareStatus({ configured: false, environment: 'unknown' }));
+        .then(status => { if (active) setSquareStatus(status); })
+        .catch(() => { if (active) setSquareStatus({ configured: false, environment: 'unknown' }); });
       ensureGoogleMapsLoaded().catch(() => {});
     }
+
+    return () => {
+      active = false;
+      window.removeEventListener('booking_config_updated', syncWorkerConfig);
+    };
   }, [isOpen, currentLang]);
 
   // Sync cart and formData when modal opens without discarding unsaved user draft
   const wasOpenRef = useRef(false);
   useEffect(() => {
     if (isOpen && !wasOpenRef.current) {
-      if (initialCart && initialCart.items.length > 0) {
-        setCart(initialCart);
+      if (initialCart) {
+        setCart(calculateCartSummary(initialCart.items, initialCart.activeCategory, adminWorkerCount));
       }
       if (initialState) {
         if (initialState.carpetDetailsSummary) {
@@ -431,9 +508,10 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     }, 60);
   };
 
-  // Propagate cart changes back to parent
-  const updateCartItems = (newItems: CartItem[]) => {
-    const updated = calculateCartSummary(newItems, cart.activeCategory);
+  // Propagate cart changes back to parent using internal admin workerCount
+  const updateCartItems = (newItems: CartItem[], nextWorkerCount?: number) => {
+    const targetWorkers = typeof nextWorkerCount === 'number' ? nextWorkerCount : adminWorkerCount;
+    const updated = calculateCartSummary(newItems, cart.activeCategory, targetWorkers);
     setCart(updated);
     if (validationError?.field === 'cart' && newItems.length > 0) {
       setValidationError(null);
@@ -956,32 +1034,14 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     return Math.max(0, cart.totalPrice - loyaltyCreditDiscount);
   }, [cart.totalPrice, loyaltyCreditDiscount]);
 
-  // Google Ads conversion tracking: fires exactly once when booking is confirmed with valid bookingId
+  // Google Ads conversion tracking: fires strictly once after Square booking creation & confirmation
   useEffect(() => {
-    if (step === 5 && bookingResult?.bookingId) {
-      try {
-        const storageKey = `gads_conv_${bookingResult.bookingId}`;
-        let alreadyTracked = false;
-        try {
-          alreadyTracked = Boolean(sessionStorage.getItem(storageKey));
-          if (!alreadyTracked) {
-            sessionStorage.setItem(storageKey, 'true');
-          }
-        } catch {
-          // ignore restricted sessionStorage contexts
-        }
-        if (!alreadyTracked && typeof (window as any).gtag === 'function') {
-          (window as any).gtag('event', 'conversion', {
-            send_to: 'AW-CONVERSION_ID/LABEL',
-            value: finalAdjustedTotal,
-            currency: 'CAD',
-            transaction_id: bookingResult.bookingId
-          });
-          console.log('[Google Ads Conversion] Event fired successfully for booking ID:', bookingResult.bookingId);
-        }
-      } catch (e) {
-        console.warn('[Google Ads Conversion] Could not fire event:', e);
-      }
+    if (step === 5 && bookingResult?.success && bookingResult?.bookingId) {
+      trackSquareBookingConversion({
+        bookingId: bookingResult.bookingId,
+        value: finalAdjustedTotal,
+        success: bookingResult.success
+      });
     }
   }, [step, bookingResult, finalAdjustedTotal]);
 
@@ -1118,6 +1178,19 @@ export const BookingModal: React.FC<BookingModalProps> = ({
         return false;
       }
 
+      if (exceedsOverallSingleDay) {
+        triggerValidation(
+          'preferredTimeSlot',
+          'booking-field-custom-schedule',
+          currentLang === 'en'
+            ? `Order duration (${cart.estimatedDuration.en}) exceeds maximum single-day working hours. Please coordinate custom scheduling by phone/SMS.`
+            : currentLang === 'ua'
+            ? `Тривалість замовлення (${cart.estimatedDuration.ua}) перевищує максимум робочого дня. Узгодьте індивідуальний графік по телефону/SMS.`
+            : `La durée totale (${cart.estimatedDuration.fr}) dépasse la capacité d'une seule journée. Veuillez coordonner un horaire sur mesure par téléphone/SMS.`
+        );
+        return false;
+      }
+
       if (!formData.preferredDate) {
         triggerValidation(
           'preferredDate',
@@ -1144,10 +1217,26 @@ export const BookingModal: React.FC<BookingModalProps> = ({
         return false;
       }
 
-      // Schedule availability validation (America/Toronto)
+      // Schedule & duration capacity validation (America/Toronto)
       const scheduleValidation = validateBookingSchedule(formData.preferredDate, formData.preferredTimeSlot);
       if (!scheduleValidation.isValid) {
         const errorMsg = scheduleValidation.error?.[currentLang] || scheduleValidation.error?.fr || 'Ce créneau horaire n\'est pas disponible pour cette date.';
+        triggerValidation('preferredTimeSlot', 'booking-field-timeslot', errorMsg);
+        return false;
+      }
+
+      const fitCheck = doesDurationFitInSlot(
+        formData.preferredDate,
+        formData.preferredTimeSlot,
+        requiredDurationMinutes
+      );
+      if (!fitCheck.fits) {
+        const errorMsg =
+          currentLang === 'en'
+            ? `Selected slot cannot fit ${cart.estimatedDuration.en} before closing (21:00). Please choose an earlier date/time or coordinate by SMS.`
+            : currentLang === 'ua'
+            ? `Обраний час не вміщує тривалість ${cart.estimatedDuration.ua} до кінця робочого дня (21:00). Оберіть раніший час або іншу дату.`
+            : `Ce créneau ne permet pas de réaliser ${cart.estimatedDuration.fr} avant la fin de journée (21h00). Choisissez un horaire plus tôt ou une autre date.`;
         triggerValidation('preferredTimeSlot', 'booking-field-timeslot', errorMsg);
         return false;
       }
@@ -1233,12 +1322,15 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     } else if (step === 3) {
       if (!validateStep(3)) return;
 
-      const fullVehicleName = `${vehicleMakeInput.trim()} ${vehicleModelInput.trim()} ${vehicleYearInput.trim()}`.trim();
-      const vehicleDesc = fullVehicleName || vehicleMakeModelInput.trim();
+      const isVehicleOrder = !WINTER_MODE && (hasAutoInCart || hasTruckInCart);
+      const fullVehicleName = isVehicleOrder
+        ? `${vehicleMakeInput.trim()} ${vehicleModelInput.trim()} ${vehicleYearInput.trim()}`.trim()
+        : '';
+      const vehicleDesc = isVehicleOrder ? (fullVehicleName || vehicleMakeModelInput.trim()) : '';
 
       // Compile dynamic notes freshly from raw userNotesInput (prevents duplication on Back -> Next)
       const notesParts: string[] = [];
-      if (!WINTER_MODE && (hasAutoInCart || hasTruckInCart || vehicleMakeInput)) {
+      if (isVehicleOrder && (vehicleMakeInput || hasAutoInCart || hasTruckInCart)) {
         notesParts.push(`Véhicule: [${vehicleCategoryInput === 'suv' ? 'VUS/SUV' : vehicleCategoryInput === 'truck_van' ? 'Camionnette/Van' : 'Auto/Berline'}] ${fullVehicleName}`);
       }
       if (hasFurnitureInCart) {
@@ -1262,11 +1354,11 @@ export const BookingModal: React.FC<BookingModalProps> = ({
 
       setFormData(prev => ({
         ...prev,
-        vehicleCategory: vehicleCategoryInput,
-        vehicleMake: vehicleMakeInput.trim(),
-        vehicleModel: vehicleModelInput.trim(),
-        vehicleYear: vehicleYearInput.trim(),
-        vehicleMakeModel: vehicleDesc,
+        vehicleCategory: isVehicleOrder ? vehicleCategoryInput : undefined,
+        vehicleMake: isVehicleOrder ? vehicleMakeInput.trim() : '',
+        vehicleModel: isVehicleOrder ? vehicleModelInput.trim() : '',
+        vehicleYear: isVehicleOrder ? vehicleYearInput.trim() : '',
+        vehicleMakeModel: isVehicleOrder ? vehicleDesc : '',
         notes: notesParts.join(' | '),
         bookingPhotos
       }));
@@ -1275,6 +1367,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
       setStep(4);
     } else if (step === 4) {
       if (isSubmitting) return;
+      if (!validateStep(3)) return;
       // Final confirmation & submission directly to Square Bookings API
       setIsSubmitting(true);
       setSubmissionError(null);
@@ -1283,16 +1376,19 @@ export const BookingModal: React.FC<BookingModalProps> = ({
       try {
         const rawPostal = postalCodeInput.trim() || formData.confirmedPostalCode || formData.postalCode || formData.googlePostalCode || '';
         const normalizedPostal = normalizeCanadianPostalCode(rawPostal);
-        const fullVehicleName = `${vehicleMakeInput.trim()} ${vehicleModelInput.trim()} ${vehicleYearInput.trim()}`.trim();
+        const isVehicleOrder = !WINTER_MODE && (hasAutoInCart || hasTruckInCart);
+        const fullVehicleName = isVehicleOrder
+          ? `${vehicleMakeInput.trim()} ${vehicleModelInput.trim()} ${vehicleYearInput.trim()}`.trim()
+          : '';
         const phoneCheck = normalizeCanadianPhoneClient(phoneInput.trim() || formData.clientPhone || '');
 
         const finalSubmissionData = {
           ...formData,
-          vehicleCategory: vehicleCategoryInput,
-          vehicleMake: vehicleMakeInput.trim(),
-          vehicleModel: vehicleModelInput.trim(),
-          vehicleYear: vehicleYearInput.trim(),
-          vehicleMakeModel: fullVehicleName || formData.vehicleMakeModel,
+          vehicleCategory: isVehicleOrder ? vehicleCategoryInput : undefined,
+          vehicleMake: isVehicleOrder ? vehicleMakeInput.trim() : undefined,
+          vehicleModel: isVehicleOrder ? vehicleModelInput.trim() : undefined,
+          vehicleYear: isVehicleOrder ? vehicleYearInput.trim() : undefined,
+          vehicleMakeModel: isVehicleOrder ? (fullVehicleName || formData.vehicleMakeModel) : '',
           bookingPhotos,
           clientName: clientName.trim() || formData.clientName,
           clientPhone: phoneCheck.isValid ? phoneCheck.e164 : (phoneInput.trim() || formData.clientPhone),
@@ -2125,6 +2221,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                   <div className="space-y-2">
                     {cart.items.map((item) => {
                       const isAuto = item.category === 'auto';
+                      const isCarpetArea = item.id === 'carpet_sqft';
                       return (
                         <div
                           key={item.id}
@@ -2149,29 +2246,31 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                           </div>
 
                           <div className="flex items-center gap-3">
-                            <div className="flex items-center bg-[#050A06] border border-[#1A2E1E] rounded-lg">
-                              <button
-                                type="button"
-                                onClick={() => handleQuantityChange(item.id, -1)}
-                                className="px-2 py-1 text-xs text-[#9CA3AF] hover:text-white transition-colors cursor-pointer"
-                              >
-                                -
-                              </button>
-                              <span className="px-2 text-xs font-mono font-bold text-white">
-                                {item.quantity}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => handleQuantityChange(item.id, 1)}
-                                className="px-2 py-1 text-xs text-[#9CA3AF] hover:text-white transition-colors cursor-pointer"
-                              >
-                                +
-                              </button>
-                            </div>
+                            {!isCarpetArea && !isAuto && (
+                              <div className="flex items-center bg-[#050A06] border border-[#1A2E1E] rounded-lg">
+                                <button
+                                  type="button"
+                                  onClick={() => handleQuantityChange(item.id, -1)}
+                                  className="px-2 py-1 text-xs text-[#9CA3AF] hover:text-white transition-colors cursor-pointer"
+                                >
+                                  -
+                                </button>
+                                <span className="px-2 text-xs font-mono font-bold text-white">
+                                  {item.quantity}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleQuantityChange(item.id, 1)}
+                                  className="px-2 py-1 text-xs text-[#9CA3AF] hover:text-white transition-colors cursor-pointer"
+                                >
+                                  +
+                                </button>
+                              </div>
+                            )}
 
                             <div className="text-right min-w-[60px]">
                               <span className="text-xs font-mono font-black text-[#22C55E]">
-                                {item.totalPrice} $ CAD
+                                {item.totalPrice % 1 === 0 ? item.totalPrice : item.totalPrice.toFixed(2)} $ CAD
                               </span>
                             </div>
 
@@ -2207,7 +2306,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                     ))}
                     {(WINTER_MODE ? EXTRA_SERVICES.filter(e => e.id !== 'child_seat' && e.id !== 'heavy_dirt') : EXTRA_SERVICES).map((extra) => {
                       const isAdded = cart.items.some(it => it.id === extra.id);
-                      const durBadge = extra.durationHours === 0.5 ? '+30 min' : `+${extra.durationHours} h`;
+                      const durBadge = `+${calculateDynamicDuration(extra.price, workerCount).formatted[currentLang]}`;
                       return (
                         <button
                           key={extra.id}
@@ -2229,10 +2328,10 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                 </div>
 
                 {/* Cart Pricing Breakdown */}
-                <div className="pt-3 border-t border-[#1A2E1E] space-y-1.5 text-xs font-mono">
+                <div className="pt-3 border-t border-[#1A2E1E] space-y-2 text-xs font-mono">
                   <div className="flex justify-between text-[#9CA3AF]">
                     <span>{t.subtotalLabel}</span>
-                    <span>{cart.subtotal} $ CAD</span>
+                    <span>{cart.subtotal % 1 === 0 ? cart.subtotal : cart.subtotal.toFixed(2)} $ CAD</span>
                   </div>
 
                   {cart.minimumAdjustment > 0 && (
@@ -2244,7 +2343,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                           ? 'Мінімальне замовлення виїзду :'
                           : 'Ajustement minimum de déplacement :'}
                       </span>
-                      <span>+{cart.minimumAdjustment} $ CAD</span>
+                      <span>+{cart.minimumAdjustment.toFixed(2)} $ CAD</span>
                     </div>
                   )}
 
@@ -2262,7 +2361,9 @@ export const BookingModal: React.FC<BookingModalProps> = ({
 
                   <div className="flex justify-between text-base font-black text-white pt-2 border-t border-[#1A2E1E]">
                     <span>{t.totalEstimated}</span>
-                    <span className="text-[#22C55E]">{finalAdjustedTotal} $ CAD</span>
+                    <span className="text-[#22C55E]">
+                      {finalAdjustedTotal % 1 === 0 ? finalAdjustedTotal : finalAdjustedTotal.toFixed(2)} $ CAD
+                    </span>
                   </div>
                 </div>
               </div>
@@ -2459,157 +2560,225 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                 </div>
               )}
 
-              {/* Date & Time Slot Selection */}
+              {/* Date & Time Slot Selection or Custom Scheduling Coordination */}
               <div className="space-y-4">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
-                  {/* 1. Visual Calendar Picker (French, Monday-first, touch-friendly) */}
-                  <div>
-                    <label className="block text-xs font-mono font-bold text-[#D1D5DB] mb-1.5 uppercase">
-                      {t.dateLabel}
-                    </label>
-                    <VisualDatePicker
-                      id="booking-field-date"
-                      selectedDate={formData.preferredDate}
-                      onSelectDate={handleDateSelect}
-                      hasError={validationError?.field === 'preferredDate'}
-                    />
-                    {validationError?.field === 'preferredDate' && (
-                      <p className="text-red-400 text-xs mt-1 font-medium">{validationError.message}</p>
-                    )}
-                  </div>
-
-                  {/* 2. Real Square Availability Time Slot Selector */}
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label className="block text-xs font-mono font-bold text-[#D1D5DB] uppercase">
-                        {t.timeSlotLabel}
-                      </label>
-                      {isLoadingSquareAvailability && (
-                        <span className="text-[11px] text-[#22C55E] flex items-center gap-1 font-mono">
-                          <span className="w-1.5 h-1.5 rounded-full bg-[#22C55E] animate-ping" />
-                          Square direct...
-                        </span>
-                      )}
+                {exceedsOverallSingleDay ? (
+                  <div
+                    id="booking-field-custom-schedule"
+                    className="p-4 rounded-xl bg-amber-950/35 border-2 border-amber-400/60 text-xs text-amber-100 space-y-3"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <AlertCircle className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <h4 className="text-sm font-bold text-amber-200">
+                          {currentLang === 'en'
+                            ? 'Custom Multi-Day Scheduling Required'
+                            : currentLang === 'ua'
+                            ? 'Потрібне індивідуальне планування графіка'
+                            : 'Planification personnalisée requise'}
+                        </h4>
+                        <p className="text-xs text-amber-100/90 leading-relaxed">
+                          {currentLang === 'en'
+                            ? `Your selection totals ${cart.estimatedDuration.en}, which exceeds single-day hours (max 13 hrs). We cannot squeeze this into one Square slot cleanly.`
+                            : currentLang === 'ua'
+                            ? `Обрані послуги триватимуть ${cart.estimatedDuration.ua}, що перевищує ліміт одного робочого дня (макс. 13 год).`
+                            : `Vos prestations représentent une durée totale de ${cart.estimatedDuration.fr}, ce qui dépasse la capacité d'une seule journée (13 h max).`}
+                        </p>
+                      </div>
                     </div>
 
-                    {!formData.preferredDate ? (
-                      <div className="p-3 rounded-xl bg-[#080E0A] border border-[#203926] text-xs text-gray-400 flex items-center gap-2">
-                        <Clock className="w-4 h-4 text-gray-500 shrink-0" />
-                        <span>Sélectionnez d'abord une date sur le calendrier.</span>
+                    <div className="pt-2 border-t border-amber-500/30 space-y-2">
+                      <p className="text-[11px] text-amber-100/80">
+                        {currentLang === 'en'
+                          ? 'Or coordinate custom dates directly with Max (your full itemized cart transfers automatically via SMS):'
+                          : currentLang === 'ua'
+                          ? 'Або узгодьте індивідуальний графік безпосередньо з Максом (список послуг та тривалість передаються в SMS):'
+                          : 'Ou coordonnez un horaire sur mesure directement avec Max (votre panier détaillé est transmis par SMS) :'}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <a
+                          href={`tel:${DYNASTIE_INFO.phones[0].raw}`}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0D1A10] border border-[#22C55E]/40 text-[#86EFAC] font-mono font-bold text-xs"
+                        >
+                          <Phone className="w-3.5 h-3.5 text-[#22C55E]" />
+                          <span>873-657-5102</span>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={handleSendSms}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#142A1A] border border-[#22C55E]/50 hover:border-[#22C55E] text-[#86EFAC] font-bold text-xs cursor-pointer transition-colors"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                          <span>{t.btnSmsMax}</span>
+                        </button>
                       </div>
-                    ) : isLoadingSquareAvailability ? (
-                      <div className="p-3 rounded-xl bg-[#0F2013] border border-[#22C55E]/40 text-xs text-[#86EFAC] flex items-center gap-2.5">
-                        <div className="w-3.5 h-3.5 border-2 border-[#22C55E] border-t-transparent rounded-full animate-spin shrink-0" />
-                        <span>Recherche des disponibilités en direct sur Square...</span>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+                      {/* 1. Visual Calendar Picker */}
+                      <div>
+                        <label className="block text-xs font-mono font-bold text-[#D1D5DB] mb-1.5 uppercase">
+                          {t.dateLabel}
+                        </label>
+                        <VisualDatePicker
+                          id="booking-field-date"
+                          selectedDate={formData.preferredDate}
+                          onSelectDate={handleDateSelect}
+                          hasError={validationError?.field === 'preferredDate'}
+                        />
+                        {validationError?.field === 'preferredDate' && (
+                          <p className="text-red-400 text-xs mt-1 font-medium">{validationError.message}</p>
+                        )}
                       </div>
-                    ) : squareAvailabilityChecked && squareAvailableSlots.length === 0 ? (
-                      <div className="p-3.5 rounded-xl bg-red-950/30 border border-red-500/50 text-xs text-red-200 space-y-2.5">
-                        <p className="font-semibold text-red-300">
-                          ⚠️ {squareAvailabilityNotice ||
-                            (currentLang === 'en'
-                              ? 'No available time slots for this date.'
-                              : currentLang === 'ua'
-                              ? 'Немає вільних годин на цю дату.'
-                              : 'Aucun créneau disponible pour cette date.')}
-                        </p>
-                        <p className="text-[11px] text-gray-300">
-                          {currentLang === 'en'
-                            ? `Please select another date on the calendar (${formData.preferredDate}) or use an option below:`
-                            : currentLang === 'ua'
-                            ? `Оберіть іншу дату в календарі (${formData.preferredDate}) або скористайтесь одним із варіантів нижче:`
-                            : `Veuillez choisir une autre date sur le calendrier (${formData.preferredDate}) ou utiliser une option ci-dessous :`}
-                        </p>
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          <a
-                            href={`tel:${DYNASTIE_INFO.phones[0].raw}`}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D1A10] border border-[#22C55E]/40 text-[#86EFAC] font-mono font-bold text-[11px]"
-                          >
-                            <Phone className="w-3.5 h-3.5 text-[#22C55E]" />
-                            <span>873-657-5102</span>
-                          </a>
-                          <button
-                            type="button"
-                            onClick={handleOpenSquareFallback}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#22C55E] hover:bg-[#16A34A] text-black font-bold text-[11px] cursor-pointer transition-colors"
-                          >
-                            <span>{t.btnFallbackSquare}</span>
-                            <ExternalLink className="w-3 h-3" />
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        {/* Interactive pills of real Square slots */}
-                        <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 max-h-36 overflow-y-auto p-1.5 bg-[#080E0A] rounded-xl border border-[#203926]">
-                          {squareAvailableSlots.map(slot => (
-                            <button
-                              key={slot.value}
-                              type="button"
-                              onClick={() => {
-                                setFormData(prev => ({ ...prev, preferredTimeSlot: slot.value }));
-                                if (validationError?.field === 'preferredTimeSlot') setValidationError(null);
-                              }}
-                              className={`py-2 px-1.5 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer text-center ${
-                                formData.preferredTimeSlot === slot.value
-                                  ? 'bg-[#22C55E] text-black shadow-md shadow-[#22C55E]/40 scale-105 z-10'
-                                  : 'bg-[#101D14] text-gray-200 hover:bg-[#1A3322] hover:text-white border border-[#203926]/60'
-                              }`}
-                            >
-                              {slot.label}
-                            </button>
-                          ))}
+
+                      {/* 2. Real Square Availability Time Slot Selector */}
+                      <div>
+                        <div className="flex items-center justify-between mb-1.5">
+                          <label className="block text-xs font-mono font-bold text-[#D1D5DB] uppercase">
+                            {t.timeSlotLabel}
+                          </label>
+                          {isLoadingSquareAvailability && (
+                            <span className="text-[11px] text-[#22C55E] flex items-center gap-1 font-mono">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#22C55E] animate-ping" />
+                              Square direct...
+                            </span>
+                          )}
                         </div>
 
-                        {/* Synchronized accessible select dropdown */}
-                        <div className="relative">
-                          <select
-                            id="booking-field-timeslot"
-                            value={formData.preferredTimeSlot}
-                            onChange={(e) => {
-                              setFormData(prev => ({ ...prev, preferredTimeSlot: e.target.value }));
-                              if (validationError?.field === 'preferredTimeSlot') setValidationError(null);
-                            }}
-                            className={`w-full bg-[#080E0A] rounded-xl px-3 py-2 text-xs text-white border transition-all ${
-                              validationError?.field === 'preferredTimeSlot'
-                                ? 'border-2 border-red-500 bg-red-950/20'
-                                : 'border border-[#203926] focus:border-[#22C55E]'
-                            }`}
-                          >
-                            <option value="">-- Choisir un créneau horaire --</option>
-                            {squareAvailableSlots.map(slot => (
-                              <option key={slot.value} value={slot.value}>
-                                {slot.label} (Heure locale Québec)
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                        {!formData.preferredDate ? (
+                          <div className="p-3 rounded-xl bg-[#080E0A] border border-[#203926] text-xs text-gray-400 flex items-center gap-2">
+                            <Clock className="w-4 h-4 text-gray-500 shrink-0" />
+                            <span>
+                              {currentLang === 'en'
+                                ? 'Select a date on the calendar first.'
+                                : currentLang === 'ua'
+                                ? 'Спочатку оберіть дату в календарі.'
+                                : "Sélectionnez d'abord une date sur le calendrier."}
+                            </span>
+                          </div>
+                        ) : isLoadingSquareAvailability ? (
+                          <div className="p-3 rounded-xl bg-[#0F2013] border border-[#22C55E]/40 text-xs text-[#86EFAC] flex items-center gap-2.5">
+                            <div className="w-3.5 h-3.5 border-2 border-[#22C55E] border-t-transparent rounded-full animate-spin shrink-0" />
+                            <span>
+                              {currentLang === 'en'
+                                ? `Checking Square slots for ${cart.estimatedDuration.en}...`
+                                : currentLang === 'ua'
+                                ? `Перевірка вільних слотів Square на ${cart.estimatedDuration.ua}...`
+                                : `Recherche des créneaux Square pour ${cart.estimatedDuration.fr}...`}
+                            </span>
+                          </div>
+                        ) : (squareAvailabilityChecked && squareAvailableSlots.length === 0) || exceedsSelectedDayCapacity ? (
+                          <div className="p-3.5 rounded-xl bg-red-950/30 border border-red-500/50 text-xs text-red-200 space-y-2.5">
+                            <p className="font-semibold text-red-300">
+                              ⚠️ {squareAvailabilityNotice ||
+                                (currentLang === 'en'
+                                  ? 'No available time slots fit this duration on the selected date.'
+                                  : currentLang === 'ua'
+                                  ? 'На обрану дату немає вільного вікна для цієї тривалості.'
+                                  : 'Aucun créneau disponible ne convient à cette durée pour cette date.')}
+                            </p>
+                            <p className="text-[11px] text-gray-300">
+                              {currentLang === 'en'
+                                ? 'Choose a weekend/Friday date with longer hours, or coordinate by phone/SMS:'
+                                : currentLang === 'ua'
+                                ? 'Оберіть іншу дату (наприклад пʼятницю або вихідні) чи узгодьте час по телефону/SMS:'
+                                : 'Choisissez un autre jour (ex. vendredi ou week-end avec plus d’heures) ou contactez-nous :'}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              <a
+                                href={`tel:${DYNASTIE_INFO.phones[0].raw}`}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D1A10] border border-[#22C55E]/40 text-[#86EFAC] font-mono font-bold text-[11px]"
+                              >
+                                <Phone className="w-3.5 h-3.5 text-[#22C55E]" />
+                                <span>873-657-5102</span>
+                              </a>
+                              <button
+                                type="button"
+                                onClick={handleSendSms}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#142A1A] border border-[#22C55E]/50 text-[#86EFAC] font-bold text-[11px] cursor-pointer transition-colors"
+                              >
+                                <MessageSquare className="w-3.5 h-3.5" />
+                                <span>{t.btnSmsMax}</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {/* Interactive pills of real Square slots */}
+                            <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 max-h-36 overflow-y-auto p-1.5 bg-[#080E0A] rounded-xl border border-[#203926]">
+                              {squareAvailableSlots.map(slot => (
+                                <button
+                                  key={slot.value}
+                                  type="button"
+                                  onClick={() => {
+                                    setFormData(prev => ({ ...prev, preferredTimeSlot: slot.value }));
+                                    if (validationError?.field === 'preferredTimeSlot') setValidationError(null);
+                                  }}
+                                  className={`py-2 px-1.5 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer text-center ${
+                                    formData.preferredTimeSlot === slot.value
+                                      ? 'bg-[#22C55E] text-black shadow-md shadow-[#22C55E]/40 scale-105 z-10'
+                                      : 'bg-[#101D14] text-gray-200 hover:bg-[#1A3322] hover:text-white border border-[#203926]/60'
+                                  }`}
+                                >
+                                  {slot.label}
+                                </button>
+                              ))}
+                            </div>
 
-                        <div className="flex items-center justify-between text-[11px] text-[#86EFAC] px-1">
-                          <span className="flex items-center gap-1.5">
-                            <span className="w-1.5 h-1.5 rounded-full bg-[#22C55E]" />
-                            {squareAvailableSlots.length} créneaux réels disponibles sur Square
-                          </span>
-                          <span className="text-gray-400 font-mono">
-                            {formData.preferredTimeSlot ? `Sélectionné : ${formData.preferredTimeSlot}` : ''}
-                          </span>
-                        </div>
+                            {/* Synchronized accessible select dropdown */}
+                            <div className="relative">
+                              <select
+                                id="booking-field-timeslot"
+                                value={formData.preferredTimeSlot}
+                                onChange={(e) => {
+                                  setFormData(prev => ({ ...prev, preferredTimeSlot: e.target.value }));
+                                  if (validationError?.field === 'preferredTimeSlot') setValidationError(null);
+                                }}
+                                className={`w-full bg-[#080E0A] rounded-xl px-3 py-2 text-xs text-white border transition-all ${
+                                  validationError?.field === 'preferredTimeSlot'
+                                    ? 'border-2 border-red-500 bg-red-950/20'
+                                    : 'border border-[#203926] focus:border-[#22C55E]'
+                                }`}
+                              >
+                                <option value="">-- Choisir un créneau horaire --</option>
+                                {squareAvailableSlots.map(slot => (
+                                  <option key={slot.value} value={slot.value}>
+                                    {slot.label} (Heure locale Québec)
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div className="flex items-center justify-between text-[11px] text-[#86EFAC] px-1">
+                              <span className="flex items-center gap-1.5">
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#22C55E]" />
+                                {squareAvailableSlots.length} créneaux disponibles ({cart.estimatedDuration[currentLang] || cart.estimatedDuration.fr})
+                              </span>
+                              <span className="text-gray-400 font-mono">
+                                {formData.preferredTimeSlot ? `Sélectionné : ${formData.preferredTimeSlot}` : ''}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+
+                        {validationError?.field === 'preferredTimeSlot' && (
+                          <p className="text-red-400 text-xs mt-1 font-medium">{validationError.message}</p>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Availability Notice Banner */}
+                    {formData.preferredDate && squareAvailableSlots.length > 0 && (
+                      <div className="flex items-center gap-2 p-2.5 rounded-lg bg-[#0F2013] border border-[#22C55E]/40 text-xs text-[#86EFAC]">
+                        <Clock className="w-4 h-4 text-[#22C55E] shrink-0" />
+                        <span>
+                          📅 Disponibilités Square confirmées pour le {formData.preferredDate} ({squareAvailableSlots.length} créneaux compatibles avec {cart.estimatedDuration[currentLang] || cart.estimatedDuration.fr}).
+                        </span>
                       </div>
                     )}
-
-                    {validationError?.field === 'preferredTimeSlot' && (
-                      <p className="text-red-400 text-xs mt-1 font-medium">{validationError.message}</p>
-                    )}
-                  </div>
-                </div>
-
-                {/* Availability Notice Banner */}
-                {formData.preferredDate && squareAvailableSlots.length > 0 && (
-                  <div className="flex items-center gap-2 p-2.5 rounded-lg bg-[#0F2013] border border-[#22C55E]/40 text-xs text-[#86EFAC]">
-                    <Clock className="w-4 h-4 text-[#22C55E] shrink-0" />
-                    <span>
-                      📅 Disponibilités Square confirmées pour le {formData.preferredDate} ({squareAvailableSlots.length} créneaux ouverts au Québec).
-                    </span>
-                  </div>
+                  </>
                 )}
               </div>
 
@@ -2721,12 +2890,31 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                 {/* Services List */}
                 <div className="space-y-2 pt-2 border-t border-[#18341E]">
                   <div className="text-[10px] text-[#9CA3AF] uppercase font-mono">Prestations sélectionnées ({cart.items.length})</div>
-                  {cart.items.map((it) => (
-                    <div key={it.id} className="flex justify-between items-center text-xs">
-                      <span className="text-white">{it.quantity} × {it.name[currentLang] || it.name.fr}</span>
-                      <span className="font-mono text-[#86EFAC] font-bold">{it.totalPrice} $ CAD</span>
-                    </div>
-                  ))}
+                  {cart.items.map((it) => {
+                    const itemDetail = it.details?.[currentLang] || it.details?.fr;
+                    return (
+                      <div key={it.id} className="flex justify-between items-start gap-3 text-xs">
+                        <div className="min-w-0">
+                          <div className="text-white font-medium">
+                            {it.quantity} × {it.name[currentLang] || it.name.fr}
+                            {it.quantity > 1 && (
+                              <span className="text-[#9CA3AF] font-mono text-[10px] ml-1.5">
+                                ({it.unitPrice % 1 === 0 ? it.unitPrice : it.unitPrice.toFixed(2)} $ / u.)
+                              </span>
+                            )}
+                          </div>
+                          {itemDetail && (
+                            <div className="text-[10px] text-[#9CA3AF] leading-snug">
+                              {itemDetail}
+                            </div>
+                          )}
+                        </div>
+                        <span className="font-mono text-[#86EFAC] font-bold shrink-0">
+                          {it.totalPrice % 1 === 0 ? it.totalPrice : it.totalPrice.toFixed(2)} $ CAD
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
 
                 {/* Minimum adjustment if applicable */}
@@ -2739,13 +2927,18 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                         ? 'Мінімальне замовлення виїзду :'
                         : 'Ajustement minimum de déplacement :'}
                     </span>
-                    <span className="font-mono font-bold">+{cart.minimumAdjustment} $ CAD</span>
+                    <span className="font-mono font-bold">+{cart.minimumAdjustment.toFixed(2)} $ CAD</span>
                   </div>
                 )}
 
                 {/* Estimated Duration */}
                 <div className="flex justify-between items-center text-xs text-[#9CA3AF] pt-2 border-t border-[#18341E]">
-                  <span>{currentLang === 'fr' ? 'Durée totale estimée :' : currentLang === 'ua' ? 'Орієнтовний час :' : 'Estimated total duration :'}</span>
+                  <span>
+                    {currentLang === 'fr' ? 'Durée totale estimée' : currentLang === 'ua' ? 'Орієнтовний час' : 'Estimated total duration'}
+                    {workerCount > 1
+                      ? (currentLang === 'fr' ? ` (${workerCount} techniciens) :` : currentLang === 'ua' ? ` (${workerCount} техніки) :` : ` (${workerCount} technicians) :`)
+                      : ' :'}
+                  </span>
                   <span className="font-mono text-[#86EFAC] font-bold">
                     {cart.estimatedDuration[currentLang] || cart.estimatedDuration.fr}
                   </span>
@@ -2754,7 +2947,9 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                 {/* Total */}
                 <div className="pt-2 border-t border-[#18341E] flex justify-between items-center text-base font-bold">
                   <span className="text-white">Total estimé :</span>
-                  <span className="text-xl font-mono font-black text-[#22C55E]">{finalAdjustedTotal} $ CAD</span>
+                  <span className="text-xl font-mono font-black text-[#22C55E]">
+                    {finalAdjustedTotal % 1 === 0 ? finalAdjustedTotal : finalAdjustedTotal.toFixed(2)} $ CAD
+                  </span>
                 </div>
 
                 {/* Submission Error Alert */}

@@ -485,3 +485,97 @@ export function formatSquareSlotToQuebecTime(utcIsoString: string): { value: str
     label: `${hour}h${minute}`
   };
 }
+
+export const MAX_DAILY_END_MINUTES = 21 * 60; // 21:00 (9:00 PM America/Toronto)
+export const MAX_SINGLE_DAY_CAPACITY_MINUTES = MAX_DAILY_END_MINUTES - 8 * 60; // 780 min (13h)
+
+export function getDayMaxDurationMinutes(dateStr?: string): number {
+  if (!dateStr) return MAX_SINGLE_DAY_CAPACITY_MINUTES;
+  const rule = getScheduleRuleForDate(dateStr);
+  if (!rule) return MAX_SINGLE_DAY_CAPACITY_MINUTES;
+  return Math.max(0, MAX_DAILY_END_MINUTES - rule.minMinutesFromMidnight);
+}
+
+export function doesDurationFitInSlot(
+  dateStr: string,
+  startTimeValue: string,
+  durationMinutes: number
+): {
+  fits: boolean;
+  fitsDayCapacity: boolean;
+  maxDayMinutes: number;
+  startMinutes: number;
+  endMinutes: number;
+} {
+  const maxDayMinutes = getDayMaxDurationMinutes(dateStr);
+  const safeDuration = Math.max(0, Math.round(durationMinutes || 0));
+  const fitsDayCapacity = safeDuration <= maxDayMinutes;
+  const startMinutes = parseSlotToMinutes(startTimeValue);
+  const scheduleCheck = validateBookingSchedule(dateStr, startTimeValue);
+
+  if (!scheduleCheck.isValid || startMinutes < 0) {
+    return {
+      fits: false,
+      fitsDayCapacity,
+      maxDayMinutes,
+      startMinutes,
+      endMinutes: -1
+    };
+  }
+
+  const endMinutes = startMinutes + safeDuration;
+  const fits = fitsDayCapacity && endMinutes <= MAX_DAILY_END_MINUTES;
+
+  return {
+    fits,
+    fitsDayCapacity,
+    maxDayMinutes,
+    startMinutes,
+    endMinutes
+  };
+}
+
+export function filterSlotsForDuration<T extends { value: string }>(
+  slots: T[],
+  dateStr: string,
+  durationMinutes?: number
+): T[] {
+  if (!Array.isArray(slots) || slots.length === 0) return [];
+  const safeDuration = Math.max(0, Math.round(durationMinutes || 0));
+  if (safeDuration <= 0) return slots;
+
+  const slotMinutesList = slots
+    .map(s => parseSlotToMinutes(s.value))
+    .filter(m => m >= 0)
+    .sort((a, b) => a - b);
+
+  if (slotMinutesList.length === 0) return [];
+
+  let stepMinutes = 30;
+  for (let i = 1; i < slotMinutesList.length; i++) {
+    const diff = slotMinutesList[i] - slotMinutesList[i - 1];
+    if (diff >= 15 && diff <= 60 && diff < stepMinutes) {
+      stepMinutes = diff;
+    }
+  }
+
+  const slotSet = new Set(slotMinutesList);
+  const lastSquareSlotMin = slotMinutesList[slotMinutesList.length - 1];
+
+  return slots.filter(slot => {
+    const fit = doesDurationFitInSlot(dateStr, slot.value, safeDuration);
+    if (!fit.fits) return false;
+
+    if (safeDuration > stepMinutes && fit.startMinutes < lastSquareSlotMin) {
+      const checkUntil = Math.min(fit.startMinutes + safeDuration - stepMinutes, lastSquareSlotMin);
+      for (let t = fit.startMinutes + stepMinutes; t <= checkUntil; t += stepMinutes) {
+        if (!slotSet.has(t)) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  });
+}
+

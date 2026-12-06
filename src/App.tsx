@@ -23,6 +23,8 @@ import {
 import { createDefaultCart } from './services/squareBookings';
 import { WINTER_MODE } from './config/winterMode';
 import { getApiUrl } from './config/api';
+import { CookieConsentBanner } from './components/CookieConsentBanner';
+import { getStoredConsentStatus } from './utils/googleAds';
 
 export function App() {
   const [currentLang, setCurrentLang] = useState<Language>('fr');
@@ -31,6 +33,9 @@ export function App() {
   const [isWriteReviewOpen, setIsWriteReviewOpen] = useState(false);
   const [isChatOpen, setIsChatOpen] = useState(false);
   const [isAiChatAvailable, setIsAiChatAvailable] = useState(false);
+  const [isConsentBannerOpen, setIsConsentBannerOpen] = useState<boolean>(
+    () => getStoredConsentStatus() === null
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -58,7 +63,7 @@ export function App() {
     };
   }, []);
   
-  const [activeCategoryTab, setActiveCategoryTab] = useState<'auto' | 'furniture' | 'carpet' | 'mattress' | 'truck'>(
+  const [activeCategoryTab, setActiveCategoryTab] = useState<'auto' | 'furniture' | 'carpet' | 'stairs' | 'mattress' | 'truck'>(
     WINTER_MODE ? 'furniture' : 'auto'
   );
   
@@ -183,7 +188,7 @@ export function App() {
     }));
   }, []);
 
-  const scrollToCalculator = (tab?: 'auto' | 'furniture' | 'carpet' | 'mattress' | 'truck') => {
+  const scrollToCalculator = (tab?: 'auto' | 'furniture' | 'carpet' | 'stairs' | 'mattress' | 'truck') => {
     if (tab) {
       setActiveCategoryTab(WINTER_MODE && tab === 'auto' ? 'furniture' : tab);
     }
@@ -272,7 +277,10 @@ export function App() {
       </main>
 
       {/* Footer with MaxLogo & Coordinates */}
-      <Footer currentLang={currentLang} />
+      <Footer
+        currentLang={currentLang}
+        onOpenCookieSettings={() => setIsConsentBannerOpen(true)}
+      />
 
       {/* Floating Bottom Quick Action Bar */}
       <StickyContactBar 
@@ -322,6 +330,13 @@ export function App() {
         isOpen={isWriteReviewOpen}
         onClose={() => setIsWriteReviewOpen(false)}
         currentLang={currentLang}
+      />
+
+      {/* Google Consent Mode v2 Banner */}
+      <CookieConsentBanner
+        currentLang={currentLang}
+        isOpen={isConsentBannerOpen}
+        onClose={() => setIsConsentBannerOpen(false)}
       />
 
     </div>

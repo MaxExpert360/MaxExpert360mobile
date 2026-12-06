@@ -6,13 +6,65 @@
 
 import { Language, VehicleCategory, ExtraDetailingService } from '../types';
 import { DETAILING_PACKAGES, EXTRA_SERVICES } from '../data/dynastieData';
-import { formatDurationLocalized, formatSingleDuration } from './durationFormatter';
+import { formatSingleDuration } from './durationFormatter';
+
+export const INTERNAL_HOURLY_RATE_CAD = 50;
+
+export interface DynamicDurationResult {
+  workerCount: number;
+  estimatedHours: number;
+  estimatedMinutes: number;
+  estimatedDurationMinutes: number;
+  formatted: {
+    fr: string;
+    ua: string;
+    en: string;
+  };
+}
+
+/**
+ * Dynamic work duration formula using internal 50 CAD / man-hour rate:
+ *   estimatedHours = totalServicePrice / 50
+ *   estimatedMinutes = Math.round(estimatedHours * 60)
+ *   estimatedDuration = Math.round(estimatedMinutes / workerCount)
+ * Does NOT alter any customer service prices.
+ */
+export function calculateDynamicDuration(
+  totalServicePriceCad: number,
+  workerCount: number = 1
+): DynamicDurationResult {
+  const safePrice =
+    typeof totalServicePriceCad === 'number' && Number.isFinite(totalServicePriceCad) && totalServicePriceCad > 0
+      ? totalServicePriceCad
+      : 0;
+  const safeWorkers =
+    typeof workerCount === 'number' && Number.isFinite(workerCount) && workerCount >= 1
+      ? Math.floor(workerCount)
+      : 1;
+
+  const estimatedHours = safePrice / INTERNAL_HOURLY_RATE_CAD;
+  const estimatedMinutes = Math.round(estimatedHours * 60);
+  const estimatedDurationMinutes = Math.round(estimatedMinutes / safeWorkers);
+
+  return {
+    workerCount: safeWorkers,
+    estimatedHours,
+    estimatedMinutes,
+    estimatedDurationMinutes,
+    formatted: {
+      fr: formatSingleDuration(estimatedDurationMinutes, 'fr'),
+      ua: formatSingleDuration(estimatedDurationMinutes, 'ua'),
+      en: formatSingleDuration(estimatedDurationMinutes, 'en')
+    }
+  };
+}
 
 export interface UnifiedCalculationResult {
   basePrice: number;
   extrasSum: number;
   discountAmount: number;
   totalPrice: number;
+  workerCount: number;
   uniqueExtrasList: Array<ExtraDetailingService & { quantity: number; itemTotalPrice: number; itemTotalMinutes: number }>;
   durationMinutesRange: {
     min: number;
@@ -34,6 +86,7 @@ export function calculateUnifiedBookingTotal(params: {
   discountAmount?: number;
   customBasePrice?: number;
   customDurationMinutes?: { min: number; max: number };
+  workerCount?: number;
 }): UnifiedCalculationResult {
   const {
     vehicleCategory = 'suv',
@@ -42,43 +95,24 @@ export function calculateUnifiedBookingTotal(params: {
     extraQuantities = {},
     discountAmount = 0,
     customBasePrice,
-    customDurationMinutes
+    workerCount = 1
   } = params;
 
-  // 1. Determine base package price and duration
+  // 1. Determine base package price
   let basePrice = 0;
-  let baseMinMinutes = 180;
-  let baseMaxMinutes = 240;
 
   if (typeof customBasePrice === 'number') {
     basePrice = customBasePrice;
-    if (customDurationMinutes) {
-      baseMinMinutes = customDurationMinutes.min;
-      baseMaxMinutes = customDurationMinutes.max;
-    }
   } else {
     const pkg = DETAILING_PACKAGES.find(p => p.id === packageId) || DETAILING_PACKAGES[1];
-    const catKey: 'auto' | 'suv' | 'truck_van' = 
+    const catKey: 'auto' | 'suv' | 'truck_van' =
       (vehicleCategory === 'suv' || vehicleCategory === 'truck_van') ? vehicleCategory : 'auto';
     basePrice = pkg.prices[catKey] ?? pkg.prices.auto;
-
-    if (pkg.id === 'express') {
-      baseMinMinutes = 90;
-      baseMaxMinutes = 120;
-    } else if (pkg.id === 'remise_a_neuf') {
-      baseMinMinutes = 240;
-      baseMaxMinutes = 360;
-    } else {
-      // complet
-      baseMinMinutes = 180;
-      baseMaxMinutes = 240;
-    }
   }
 
-  // 2. Strict Deduplication of extra service IDs
+  // 2. Strict Deduplication of extra service IDs (duration comes dynamically from price)
   const uniqueIds = Array.from(new Set(selectedExtras.filter(Boolean)));
   let extrasSum = 0;
-  let extraMinutes = 0;
 
   const uniqueExtrasList: Array<ExtraDetailingService & { quantity: number; itemTotalPrice: number; itemTotalMinutes: number }> = [];
 
@@ -87,47 +121,41 @@ export function calculateUnifiedBookingTotal(params: {
     if (!extra) continue;
 
     const qty = Math.max(1, Number(extraQuantities[extra.id]) || 1);
-    const itemTotalPrice = extra.price * qty;
-    const durHours = extra.durationHours ?? 1;
-    const itemTotalMinutes = Math.round(durHours * 60 * qty);
+    const itemTotalPrice = Math.round(extra.price * qty * 100) / 100;
+    const itemDynamic = calculateDynamicDuration(itemTotalPrice, workerCount);
 
     extrasSum += itemTotalPrice;
-    extraMinutes += itemTotalMinutes;
 
     uniqueExtrasList.push({
       ...extra,
       quantity: qty,
       itemTotalPrice,
-      itemTotalMinutes
+      itemTotalMinutes: itemDynamic.estimatedDurationMinutes
     });
   }
 
   // 3. Final Total Calculation: totalPrice = basePackagePrice + sum(extras) - discounts
   const cleanDiscount = Math.max(0, Number(discountAmount) || 0);
-  const rawTotal = basePrice + extrasSum - cleanDiscount;
-  const totalPrice = Math.max(0, Math.round(rawTotal * 100) / 100);
+  const servicePriceBeforeDiscount = Math.max(0, Math.round((basePrice + extrasSum) * 100) / 100);
+  const totalPrice = Math.max(0, Math.round((servicePriceBeforeDiscount - cleanDiscount) * 100) / 100);
 
-  // 4. Duration Calculation in Minutes
-  const totalMinMinutes = baseMinMinutes + extraMinutes;
-  const totalMaxMinutes = baseMaxMinutes + extraMinutes;
-  const totalMinutesAverage = Math.round((totalMinMinutes + totalMaxMinutes) / 2);
+  // 4. Dynamic Duration Calculation in Minutes using $50 CAD / man-hour (no double-counting extras)
+  const dynamicDuration = calculateDynamicDuration(servicePriceBeforeDiscount, workerCount);
+  const durationMinutes = dynamicDuration.estimatedDurationMinutes;
 
   return {
     basePrice,
-    extrasSum,
+    extrasSum: Math.round(extrasSum * 100) / 100,
     discountAmount: cleanDiscount,
     totalPrice,
+    workerCount: dynamicDuration.workerCount,
     uniqueExtrasList,
     durationMinutesRange: {
-      min: totalMinMinutes,
-      max: totalMaxMinutes
+      min: durationMinutes,
+      max: durationMinutes
     },
-    totalMinutesAverage,
-    durationFormatted: {
-      fr: formatDurationLocalized(totalMinMinutes, totalMaxMinutes, 'fr'),
-      ua: formatDurationLocalized(totalMinMinutes, totalMaxMinutes, 'ua'),
-      en: formatDurationLocalized(totalMinMinutes, totalMaxMinutes, 'en')
-    }
+    totalMinutesAverage: durationMinutes,
+    durationFormatted: dynamicDuration.formatted
   };
 }
 

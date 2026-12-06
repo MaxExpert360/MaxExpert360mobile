@@ -8,6 +8,36 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Montserrat:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;0,900;1,400;1,700;1,900&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+    <!-- Google Consent Mode v2 & Global Google Tag (AW-18561067117) -->
+    <script>
+      window.dataLayer = window.dataLayer || [];
+      function gtag(){dataLayer.push(arguments);}
+      (function() {
+        var storedConsent = null;
+        try {
+          var raw = localStorage.getItem('maxexpert360_consent_v2');
+          if (raw) storedConsent = JSON.parse(raw);
+        } catch (e) {}
+        var isGranted = Boolean(storedConsent && storedConsent.status === 'granted');
+        gtag('consent', 'default', {
+          ad_storage: isGranted ? 'granted' : 'denied',
+          ad_user_data: isGranted ? 'granted' : 'denied',
+          ad_personalization: isGranted ? 'granted' : 'denied',
+          analytics_storage: isGranted ? 'granted' : 'denied',
+          functionality_storage: 'granted',
+          security_storage: 'granted',
+          wait_for_update: 500
+        });
+      })();
+      gtag('set', 'url_passthrough', true);
+      gtag('set', 'ads_data_redaction', true);
+      gtag('js', new Date());
+      gtag('config', 'AW-18561067117', {
+        allow_enhanced_conversions: false
+      });
+    </script>
+    <script async src="https://www.googletagmanager.com/gtag/js?id=AW-18561067117"></script>
+    <!-- End Google Tag -->
     <!-- Facebook Pixel Code -->
     <script>
       !function(f,b,e,v,n,t,s)
