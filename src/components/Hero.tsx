@@ -1,38 +1,42 @@
 import React from 'react';
 import { 
   MapPin, 
-  ArrowRight, 
   Check, 
   Home, 
   Clock, 
-  ShieldCheck, 
   Phone, 
-  Sparkles,
-  Truck,
-  Leaf
+  Truck
 } from 'lucide-react';
 import { Language } from '../types';
-import { DYNASTIE_INFO } from '../data/dynastieData';
-import { WINTER_MODE } from '../config/winterMode';
+import {
+  ChristmasHeroGiftsScene,
+  ChristmasSnowfall,
+  SnowflakeVector
+} from './ChristmasDecorations';
 
 interface HeroProps {
   currentLang: Language;
   onOpenBooking: () => void;
   onOpenCalculator?: (tab?: 'auto' | 'furniture' | 'carpet' | 'stairs' | 'mattress' | 'truck') => void;
   onOpenWriteReview?: () => void;
+  christmasActive?: boolean;
 }
 
 export const Hero: React.FC<HeroProps> = ({
   currentLang,
-  onOpenBooking
+  onOpenBooking,
+  christmasActive = false
 }) => {
   const t = {
     fr: {
-      location: '📍 DRUMMONDVILLE ET ENVIRONS',
+      location: 'DRUMMONDVILLE ET ENVIRONS',
+      holidayGreeting: 'Joyeuses Fêtes 2026–2027 !',
       title1: 'NETTOYAGE MOBILE',
       title2: 'PROFESSIONNEL',
-      servicesList: WINTER_MODE ? 'Meubles • Tapis • Matelas' : 'Autos • Meubles • Tapis • Matelas',
-      description: 'Service mobile à domicile à Drummondville et environs. Un nettoyage professionnel en profondeur directement chez vous.',
+      servicesList:
+        'Divans en cuir et en tissu • Divans sectionnels • Fauteuils • Chaises de tous types • Matelas • Tapis • Escaliers recouverts de tapis • Moquettes résidentielles et commerciales.',
+      description:
+        'Service professionnel de nettoyage en profondeur à domicile et en entreprise. Nous redonnons propreté, fraîcheur et confort à vos meubles, tapis et surfaces textiles à Drummondville et dans les environs.',
       btnBook: 'RÉSERVER MAINTENANT →',
       btnServices: 'VOIR NOS SERVICES',
       adv1Title: 'Service mobile',
@@ -46,11 +50,14 @@ export const Hero: React.FC<HeroProps> = ({
       vanCall: 'Appel direct :'
     },
     ua: {
-      location: '📍 ДРАММОНДВІЛЬ ТА РЕГІОН',
+      location: 'ДРАММОНДВІЛЬ ТА РЕГІОН',
+      holidayGreeting: 'Зі святами 2026–2027 !',
       title1: 'МОБІЛЬНИЙ КЛІНІНГ',
       title2: 'ПРОФЕСІЙНИЙ',
-      servicesList: WINTER_MODE ? 'Меблі • Килими • Матраци' : 'Авто • Меблі • Килими • Матраци',
-      description: 'Мобільний сервіс додому в Драммондвілі та околицях. Професійне глибоке очищення безпосередньо у вас вдома.',
+      servicesList:
+        'Шкіряні та тканинні дивани • Кутові дивани • Крісла • Стільці всіх типів • Матраци • Килими • Сходи з килимовим покриттям • Житловий та комерційний ковролін.',
+      description:
+        'Професійне глибоке чищення вдома та на підприємствах. Повертаємо чистоту, свіжість і комфорт вашим меблям, килимам і текстильним поверхням у Драммондвілі та околицях.',
       btnBook: 'ЗАБРОНЮВАТИ ЗАРАЗ →',
       btnServices: 'НАШІ ПОСЛУГИ',
       adv1Title: 'Мобільний сервіс',
@@ -64,11 +71,14 @@ export const Hero: React.FC<HeroProps> = ({
       vanCall: 'Прямий дзвінок :'
     },
     en: {
-      location: '📍 DRUMMONDVILLE & AREA',
+      location: 'DRUMMONDVILLE & AREA',
+      holidayGreeting: 'Happy Holidays 2026–2027!',
       title1: 'PROFESSIONAL MOBILE',
       title2: 'CLEANING',
-      servicesList: WINTER_MODE ? 'Furniture • Carpets • Mattresses' : 'Cars • Furniture • Carpets • Mattresses',
-      description: 'Mobile at-home service in Drummondville and surrounding area. Professional deep cleaning directly at your door.',
+      servicesList:
+        'Leather & fabric sofas • Sectional couches • Armchairs • Chairs of all types • Mattresses • Area rugs • Carpeted stairs • Residential & commercial carpets.',
+      description:
+        'Professional deep cleaning service at your home or business. We restore cleanliness, freshness and comfort to your furniture, carpets and textile surfaces in Drummondville and surrounding areas.',
       btnBook: 'BOOK NOW →',
       btnServices: 'VIEW OUR SERVICES',
       adv1Title: 'Mobile service',
@@ -96,34 +106,45 @@ export const Hero: React.FC<HeroProps> = ({
       <div className="absolute top-1/4 left-1/4 -translate-x-1/2 w-[450px] h-[300px] bg-[#22C55E]/10 rounded-full blur-[130px] pointer-events-none" />
       <div className="absolute bottom-6 right-6 w-[350px] h-[250px] bg-[#16A34A]/8 rounded-full blur-[110px] pointer-events-none" />
 
+      {christmasActive && <ChristmasSnowfall variant="light" className="z-0" />}
+
       <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
           
           {/* LEFT SIDE: Hero content */}
           <div className="lg:col-span-7 space-y-4 sm:space-y-5">
             
-            {/* Small location line */}
-            <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white border border-[#BEE7CB] text-[#15803D] font-mono text-[11px] font-bold uppercase tracking-wider shadow-xs">
-              <MapPin className="w-3.5 h-3.5 text-[#16A34A]" />
-              <span>{t.location}</span>
+            {/* Location line + Festive Greeting */}
+            <div className="flex flex-wrap items-center gap-2.5 sm:gap-4">
+              <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white border border-[#BEE7CB] text-[#15803D] font-mono text-[11px] font-bold uppercase tracking-wider shadow-xs">
+                <MapPin className="w-3.5 h-3.5 text-[#16A34A]" />
+                <span>{t.location}</span>
+              </div>
+
+              {christmasActive && (
+                <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold text-[#B91C1C] tracking-wide">
+                  <SnowflakeVector className="w-4 h-4 text-[#16A34A] shrink-0" />
+                  <span>{t.holidayGreeting}</span>
+                </div>
+              )}
             </div>
 
             {/* Title */}
-            <div className="space-y-2">
-              <h1 className="text-3xl sm:text-4xl md:text-5xl font-black font-heading tracking-tight leading-[1.15] uppercase text-[#0C2417]">
+            <div className="space-y-2.5">
+              <h1 className="text-3xl sm:text-4xl md:text-5xl font-black font-heading tracking-tight leading-[1.12] uppercase text-[#0C2417]">
                 {t.title1} <br />
                 <span className="text-[#16A34A] drop-shadow-xs">
                   {t.title2}
                 </span>
               </h1>
 
-              {/* Below: Autos • Meubles • Tapis • Matelas */}
-              <p className="text-sm sm:text-base font-bold text-[#15803D] tracking-wide pt-0.5">
+              {/* Detailed textile services list */}
+              <p className="text-sm sm:text-base font-bold text-[#15803D] leading-snug tracking-wide pt-0.5 max-w-2xl">
                 {t.servicesList}
               </p>
 
-              {/* Text */}
-              <p className="text-xs sm:text-sm text-[#2E5440] font-normal leading-relaxed pt-1 max-w-xl">
+              {/* Description */}
+              <p className="text-xs sm:text-sm text-[#2E5440] font-normal leading-relaxed pt-0.5 max-w-2xl">
                 {t.description}
               </p>
             </div>
@@ -150,11 +171,11 @@ export const Hero: React.FC<HeroProps> = ({
             </div>
 
             {/* UNDER BUTTONS: 3 Advantages */}
-            <div className="grid grid-cols-3 gap-2.5 pt-4 border-t border-[#D8EBDD]">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-4 border-t border-[#D8EBDD]">
               {/* Advantage 1 */}
-              <div className="p-2.5 sm:p-3 rounded-xl bg-white border border-[#D8EBDD] flex items-center gap-2 shadow-xs">
-                <div className="w-8 h-8 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] flex items-center justify-center text-sm shrink-0">
-                  🏠
+              <div className="p-2.5 sm:p-3 rounded-xl bg-white border border-[#D8EBDD] flex items-center gap-2.5 shadow-xs">
+                <div className="w-8 h-8 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] flex items-center justify-center text-[#16A34A] shrink-0">
+                  <Home className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
                   <div className="text-[11px] sm:text-xs font-bold text-[#0D2818] leading-tight truncate">
@@ -167,9 +188,9 @@ export const Hero: React.FC<HeroProps> = ({
               </div>
 
               {/* Advantage 2 */}
-              <div className="p-2.5 sm:p-3 rounded-xl bg-white border border-[#D8EBDD] flex items-center gap-2 shadow-xs">
-                <div className="w-8 h-8 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] flex items-center justify-center text-sm shrink-0">
-                  🕒
+              <div className="p-2.5 sm:p-3 rounded-xl bg-white border border-[#D8EBDD] flex items-center gap-2.5 shadow-xs">
+                <div className="w-8 h-8 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] flex items-center justify-center text-[#16A34A] shrink-0">
+                  <Clock className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
                   <div className="text-[11px] sm:text-xs font-bold text-[#0D2818] leading-tight truncate">
@@ -182,9 +203,9 @@ export const Hero: React.FC<HeroProps> = ({
               </div>
 
               {/* Advantage 3 */}
-              <div className="p-2.5 sm:p-3 rounded-xl bg-white border border-[#D8EBDD] flex items-center gap-2 shadow-xs">
-                <div className="w-8 h-8 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] flex items-center justify-center text-xs font-black text-[#16A34A] shrink-0">
-                  ✓
+              <div className="p-2.5 sm:p-3 rounded-xl bg-white border border-[#D8EBDD] flex items-center gap-2.5 shadow-xs">
+                <div className="w-8 h-8 rounded-lg bg-[#EAF6EE] border border-[#BEE7CB] flex items-center justify-center text-[#16A34A] shrink-0">
+                  <Check className="w-4 h-4 stroke-[2.5]" />
                 </div>
                 <div className="min-w-0">
                   <div className="text-[11px] sm:text-xs font-bold text-[#0D2818] leading-tight truncate">
@@ -199,57 +220,61 @@ export const Hero: React.FC<HeroProps> = ({
 
           </div>
 
-          {/* RIGHT SIDE: White GMC Savana Showcase with Real Image */}
+          {/* RIGHT SIDE: Christmas gifts/lantern/snow scene during holidays, original GMC Savana card restored afterward */}
           <div className="lg:col-span-5">
-            <div className="bg-white border-2 border-[#D8EBDD] hover:border-[#16A34A] rounded-2xl p-4 sm:p-5 shadow-lg relative overflow-hidden group transition-all">
-              
-              {/* Top Unit Banner */}
-              <div className="flex items-center justify-between border-b border-[#EAF5ED] pb-2.5 mb-3">
-                <div className="flex items-center gap-2">
-                  <div className="w-2.5 h-2.5 rounded-full bg-[#16A34A] animate-pulse" />
-                  <span className="text-xs font-black font-mono text-[#15803D] uppercase tracking-wider">
-                    {t.vanTitle}
+            {christmasActive ? (
+              <ChristmasHeroGiftsScene />
+            ) : (
+              <div className="bg-white border-2 border-[#D8EBDD] hover:border-[#16A34A] rounded-2xl p-4 sm:p-5 shadow-lg relative overflow-hidden group transition-all">
+                
+                {/* Top Unit Banner */}
+                <div className="flex items-center justify-between border-b border-[#EAF5ED] pb-2.5 mb-3">
+                  <div className="flex items-center gap-2">
+                    <div className="w-2.5 h-2.5 rounded-full bg-[#16A34A] animate-pulse" />
+                    <span className="text-xs font-black font-mono text-[#15803D] uppercase tracking-wider">
+                      {t.vanTitle}
+                    </span>
+                  </div>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#EAF6EE] text-[#15803D] border border-[#C6ECCF]">
+                    DRUMMONDVILLE
                   </span>
                 </div>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#EAF6EE] text-[#15803D] border border-[#C6ECCF]">
-                  DRUMMONDVILLE
-                </span>
-              </div>
 
-              {/* Real Generated Van Image Container */}
-              <div className="relative w-full aspect-[16/10] rounded-xl overflow-hidden bg-[#F0FAF3] border border-[#D8EBDD] shadow-inner">
-                <img 
-                  src="/assets/aistudio/672EAD07-829E-4A29-B3CB-4EF48E7DAF03_dbf7f12d.PNG" 
-                  alt="Max Expert 360 GMC Savana - Unité Mobile Drummondville" 
-                  className="w-full h-full object-cover object-center transition-transform duration-700 group-hover:scale-105"
-                />
-                
-                {/* Floating badge over image */}
-                <div className="absolute bottom-2.5 left-2.5 bg-white/95 backdrop-blur-md px-2.5 py-1 rounded-lg border border-[#BEE7CB] text-[10px] font-bold text-[#15803D] flex items-center gap-1.5 shadow-sm">
-                  <Truck className="w-3.5 h-3.5 text-[#16A34A]" />
-                  <span>Unité 100% Autonome</span>
+                {/* Real Generated Van Image Container */}
+                <div className="relative w-full aspect-[16/10] rounded-xl overflow-hidden bg-[#F0FAF3] border border-[#D8EBDD] shadow-inner">
+                  <img 
+                    src="/assets/aistudio/672EAD07-829E-4A29-B3CB-4EF48E7DAF03_dbf7f12d.PNG" 
+                    alt="Max Expert 360 GMC Savana - Unité Mobile Drummondville" 
+                    className="w-full h-full object-cover object-center transition-transform duration-700 group-hover:scale-105"
+                  />
+                  
+                  {/* Floating badge over image */}
+                  <div className="absolute bottom-2.5 left-2.5 bg-white/95 backdrop-blur-md px-2.5 py-1 rounded-lg border border-[#BEE7CB] text-[10px] font-bold text-[#15803D] flex items-center gap-1.5 shadow-sm">
+                    <Truck className="w-3.5 h-3.5 text-[#16A34A]" />
+                    <span>Unité 100% Autonome</span>
+                  </div>
                 </div>
-              </div>
 
-              {/* Van Highlights under image */}
-              <div className="mt-3 space-y-2.5">
-                <p className="text-xs text-[#355B46] leading-relaxed font-medium">
-                  {t.vanSub}
-                </p>
+                {/* Van Highlights under image */}
+                <div className="mt-3 space-y-2.5">
+                  <p className="text-xs text-[#355B46] leading-relaxed font-medium">
+                    {t.vanSub}
+                  </p>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#EAF5ED] text-xs">
-                  <span className="text-[#5B826C] text-xs">{t.vanCall}</span>
-                  <a 
-                    href="tel:+18736575102" 
-                    className="font-mono font-black text-[#16A34A] hover:text-[#15803D] hover:underline flex items-center gap-1.5 text-xs bg-[#EAF6EE] px-2.5 py-1 rounded-full border border-[#C6ECCF]"
-                  >
-                    <Phone className="w-3 h-3 text-[#16A34A]" />
-                    <span>873-657-5102</span>
-                  </a>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#EAF5ED] text-xs">
+                    <span className="text-[#5B826C] text-xs">{t.vanCall}</span>
+                    <a 
+                      href="tel:+18736575102" 
+                      className="font-mono font-black text-[#16A34A] hover:text-[#15803D] hover:underline flex items-center gap-1.5 text-xs bg-[#EAF6EE] px-2.5 py-1 rounded-full border border-[#C6ECCF]"
+                    >
+                      <Phone className="w-3 h-3 text-[#16A34A]" />
+                      <span>873-657-5102</span>
+                    </a>
+                  </div>
                 </div>
-              </div>
 
-            </div>
+              </div>
+            )}
           </div>
 
         </div>

@@ -22,11 +22,14 @@ import {
 } from './types';
 import { createDefaultCart } from './services/squareBookings';
 import { WINTER_MODE } from './config/winterMode';
+import { useChristmasMode } from './config/christmasMode';
+import { ChristmasTopGarland } from './components/ChristmasDecorations';
 import { getApiUrl } from './config/api';
 import { CookieConsentBanner } from './components/CookieConsentBanner';
 import { getStoredConsentStatus } from './utils/googleAds';
 
 export function App() {
+  const christmasActive = useChristmasMode();
   const [currentLang, setCurrentLang] = useState<Language>('fr');
   const [isBookingOpen, setIsBookingOpen] = useState(false);
   const [isCallbackOpen, setIsCallbackOpen] = useState(false);
@@ -201,6 +204,9 @@ export function App() {
   return (
     <div className="min-h-screen bg-[#F4FAF6] text-[#122B1E] flex flex-col selection:bg-[#16A34A] selection:text-white">
       
+      {/* Top Festive Pine Garland with Bow & Twinkling Lights (auto-disables Jan 8, 2027) */}
+      {christmasActive && <ChristmasTopGarland />}
+
       {/* 1. Header with Max Expert 360 Branding & Large Green Phone */}
       <Header 
         currentLang={currentLang}
@@ -215,14 +221,15 @@ export function App() {
       <main className="flex-1">
         
         {/* Facebook Banner */}
-        <FacebookBanner />
+        <FacebookBanner currentLang={currentLang} christmasActive={christmasActive} />
 
-        {/* 2. Hero Section: NETTOYAGE MOBILE PROFESSIONNEL & GMC Savana */}
+        {/* 2. Hero Section: NETTOYAGE MOBILE PROFESSIONNEL & Festive / GMC Showcase */}
         <Hero 
           currentLang={currentLang}
           onOpenBooking={handleOpenBooking}
           onOpenCalculator={scrollToCalculator}
           onOpenWriteReview={handleOpenWriteReview}
+          christmasActive={christmasActive}
         />
 
         {/* 3. NOS SERVICES: 4 Equal Cards with Direct Category Linking */}

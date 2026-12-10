@@ -79,6 +79,71 @@ input[type=range]::-moz-range-track {
   animation: fadeIn 0.25s ease-out forwards;
 }
 
+/* Christmas Mode GPU-only animations */
+@keyframes xmasTwinkle {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.22);
+  }
+}
+
+@keyframes xmasSnowFall {
+  0% {
+    transform: translate3d(0, -16px, 0) rotate(0deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.8;
+  }
+  85% {
+    opacity: 0.75;
+  }
+  100% {
+    transform: translate3d(var(--snow-drift, 16px), 460px, 0) rotate(180deg);
+    opacity: 0;
+  }
+}
+
+@keyframes xmasCandleGlow {
+  0%, 100% {
+    opacity: 0.55;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(1.06);
+  }
+}
+
+.xmas-twinkle {
+  animation: xmasTwinkle 2.4s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.xmas-snowflake {
+  animation-name: xmasSnowFall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+  will-change: transform, opacity;
+}
+
+.xmas-candle-glow {
+  animation: xmasCandleGlow 3.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xmas-twinkle,
+  .xmas-snowflake,
+  .xmas-candle-glow {
+    animation: none !important;
+  }
+}
+
 /* Google Places Autocomplete dropdown container styling for light theme */
 .pac-container {
   z-index: 999999 !important;
